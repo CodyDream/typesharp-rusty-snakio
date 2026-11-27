@@ -112,6 +112,15 @@ class Stmt:
       comment  -> comments[0] carries the comment
       block    -> body
       raw      -> raw source line
+      try      -> body, handlers, orelse, finalbody (see SPEC.md)
+      raise    -> expr (may be None for a bare re-raise)
+      assert   -> cond, expr (optional message)
+
+    ``handlers`` is a plain list of dicts with exactly the keys ``type``
+    (``Expr`` or ``None`` for a bare ``except``), ``name`` (``str`` or ``None``)
+    and ``body`` (``List[Stmt]``).  The two fields added for exception handling
+    are appended at the end so ``Stmt(kind, ...)`` construction stays backward
+    compatible.  See SPEC.md for the normative schema.
     """
     kind: str
     name: str = ""
@@ -124,13 +133,23 @@ class Stmt:
     comments: List[Comment] = field(default_factory=list)
     raw: str = ""
     mutable: bool = True
+    handlers: List[dict] = field(default_factory=list)
+    finalbody: List["Stmt"] = field(default_factory=list)
 
 
 @dataclass
 class Param:
+    """One named value: a function parameter, a field, or a module constant.
+
+    ``default`` is the function/field default-value expression.  ``expr`` is
+    the initializer of a module constant (see ``Module.constants``); it stays
+    ``None`` for ordinary parameters and fields.  Adding the field at the end
+    keeps ``Param(name, vtype, default)`` construction backward compatible.
+    """
     name: str
     vtype: Optional[VType] = None
     default: Optional["Expr"] = None   # default-value expression, if any
+    expr: Optional["Expr"] = None      # initializer (Module.constants entries)
 
 
 @dataclass
@@ -147,6 +166,7 @@ class Function:
     is_constructor: bool = False    # Python __init__
     is_stringify: bool = False      # Python __str__
     is_entry: bool = False          # real main() called from the __main__ guard
+    decorators: List[str] = field(default_factory=list)  # e.g. ["staticmethod"]
 
 
 @dataclass
@@ -156,6 +176,7 @@ class TypeDecl:
     fields: List[Param] = field(default_factory=list)
     methods: List[Function] = field(default_factory=list)
     comments: List[Comment] = field(default_factory=list)
+    decorators: List[str] = field(default_factory=list)  # e.g. ["dataclass(frozen=True)"]
 
 
 @dataclass
@@ -171,6 +192,13 @@ class Module:
     types: List[TypeDecl] = field(default_factory=list)
     functions: List[Function] = field(default_factory=list)
     comments: List[Comment] = field(default_factory=list)
+    # Module-level literal bindings: Param(name, vtype, expr=<initializer>),
+    # with default=None.  See SPEC.md ("Module constants").
+    constants: List[Param] = field(default_factory=list)
+    # Optional module name (e.g. the source file stem).  Backends may use it as
+    # a namespace/module identifier when translating many modules in bulk.
+    # Added at the end so existing positional construction stays valid.
+    name: str = ""
 
 
 # ---------------------------------------------------------------------------

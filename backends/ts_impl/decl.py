@@ -20,9 +20,12 @@ from .expr import (
     _mget,
     _member_is_method,
     _member_name,
+    _factory_name,
+    _factory_literal,
     _name,
     _param_name,
     _string,
+    _unquote,
 )
 
 
@@ -32,7 +35,7 @@ from .expr import (
 # Other paths are left alone: genuine JS/TS module imports (e.g.
 # ``import foo from "foo"``) must still be emitted.
 _PYTHON_STDLIB_MODULES = frozenset({
-    "abc", "argparse", "array", "ast", "asyncio", "base64", "bisect",
+    "__future__", "abc", "argparse", "array", "ast", "asyncio", "base64", "bisect",
     "builtins", "calendar", "collections", "concurrent", "configparser",
     "contextlib", "copy", "csv", "dataclasses", "datetime", "decimal",
     "difflib", "enum", "fnmatch", "fractions", "functools", "glob",
@@ -46,10 +49,23 @@ _PYTHON_STDLIB_MODULES = frozenset({
 })
 
 
+def _is_factory_default(node) -> bool:
+    """Whether *node* is a ``default_factory`` builtin expression."""
+    if isinstance(node, Expr):
+        return node.kind == "builtin" and _unquote(node.value) == "default_factory"
+    if isinstance(node, dict):
+        return (node.get("kind") == "builtin"
+                and _unquote(node.get("value")) == "default_factory")
+    return False
+
+
 def _render_default(em, default) -> str:
     """Render a ``Param.default`` as a TypeScript expression."""
     if default is None:
         return ""
+    if _is_factory_default(default):
+        node = Expr(**default) if isinstance(default, dict) else default
+        return _factory_literal(_factory_name(em, node))
     if isinstance(default, Expr):
         return em.expr(default)
     if isinstance(default, dict) and "kind" in default:
@@ -58,6 +74,61 @@ def _render_default(em, default) -> str:
         except TypeError:
             pass
     return _literal(default)
+
+
+# Python decorators have no TypeScript equivalent by default.  They are kept
+# as a short block comment so the information survives without ever emitting
+# Python decorator syntax into a TS file.
+_TS_DECORATOR_NAMES = frozenset({
+    "dataclass", "runtime_checkable", "staticmethod", "classmethod",
+    "property", "abstractmethod",
+})
+_DECO_RE = re.compile(r"^@?([A-Za-z_][A-Za-z0-9_.]*)")
+
+
+def _decorator_names(node) -> List[str]:
+    """Known decorator names from a node's fields or source comments."""
+    out: List[str] = []
+    seen = set()
+
+    def add(raw) -> None:
+        text = raw.text if isinstance(raw, Comment) else (
+            raw.raw if isinstance(raw, Expr) else str(raw or ""))
+        text = str(text or "").strip()
+        if not text:
+            return
+        match = _DECO_RE.match(text.lstrip("@"))
+        if match and match.group(1) in _TS_DECORATOR_NAMES and match.group(1) not in seen:
+            seen.add(match.group(1))
+            out.append(match.group(1))
+
+    for raw in (_mget(node, "decorators", None) or []):
+        add(raw)
+    for c in (_mget(node, "comments", None) or []):
+        if str(_mget(c, "placement", "")) == "before":
+            add(c)
+    return out
+
+
+def _decorator_lines(node) -> List[str]:
+    return ["/* @%s */" % name for name in _decorator_names(node)]
+
+
+def _visible_comments(node, drop_protocol: bool = False) -> List[Comment]:
+    """Source comments, minus Python-only decorator/base markers."""
+    out: List[Comment] = []
+    for c in (_mget(node, "comments", None) or []):
+        if str(_mget(c, "placement", "")) == "before":
+            text = str(_mget(c, "text", "") or "").strip().lstrip("@")
+            if text.split("(", 1)[0].strip() in _TS_DECORATOR_NAMES:
+                continue
+            if drop_protocol and (
+                    "protocol" in text.lower()
+                    or "runtime_checkable" in text.lower()
+                    or text.startswith("extends ")):
+                continue
+        out.append(c)
+    return out
 
 
 def _import_path(imp: Import) -> str:
@@ -199,9 +270,10 @@ class DeclMixin:
         keyword = "" if (method or signature_only) else "function "
         head = "%s%s%s(%s)%s" % (
             modifiers, keyword, name, ", ".join(pieces), ret)
+        decorators = [" " * indent + d for d in _decorator_lines(fn)]
         if signature_only:
-            return [pad + head + ";"]
-        lines = [pad + head + " {"]
+            return decorators + [pad + head + ";"]
+        lines = decorators + [pad + head + " {"]
         old_receiver = getattr(self, "receiver", "")
         if method:
             self.receiver = receiver or ""
@@ -249,9 +321,10 @@ class DeclMixin:
         name = _name(decl.name)
         kind = (decl.kind or "class").lower()
 
+        decorators = [" " * indent + d for d in _decorator_lines(decl)]
         match kind:
             case "enum":
-                lines = [pad + "enum %s {" % name]
+                lines = decorators + [pad + "enum %s {" % name]
                 fields = list(decl.fields or [])
                 for i, f in enumerate(fields):
                     comma = "," if i < len(fields) - 1 else ""
@@ -264,7 +337,7 @@ class DeclMixin:
         # A protocol is structurally typed in TypeScript, so it becomes a
         # native ``interface`` with signatures only (no stub bodies).
         keyword = "interface" if kind in ("interface", "protocol") else "class"
-        lines = [pad + "%s %s {" % (keyword, name)]
+        lines = decorators + [pad + "%s %s {" % (keyword, name)]
         declared = set()
         for f in decl.fields or []:
             if _is_decl_member(f) and _member_is_method(f):

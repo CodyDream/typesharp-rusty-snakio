@@ -60,10 +60,15 @@ def _backend(lang: str):
     return importlib.import_module("backends.{}_backend".format(lang))
 
 
-def transpile_with_module(source: str, from_lang: str, to_lang: str) -> Tuple[str, vibeir.Module]:
+def transpile_with_module(
+    source: str, from_lang: str, to_lang: str, *, module_name: str = ""
+) -> Tuple[str, vibeir.Module]:
     """Translate ``source`` and return both the emitted code and its VibeIR.
 
     Kept as a separate helper so the CLI can dump the IR with ``vibeir.dump``.
+    ``module_name`` is stored on the parsed module so backends can use it as a
+    namespace/module identifier for bulk builds.  It is keyword-only to keep
+    the original positional API intact.
     """
     # Validate both codes before importing anything, so a bad target code is
     # reported even when no frontend/backend modules are available yet.
@@ -90,12 +95,19 @@ def transpile_with_module(source: str, from_lang: str, to_lang: str) -> Tuple[st
                 from_lang, type(module).__name__
             )
         )
+    module.name = module_name
     return emit(module), module
 
 
-def transpile(source: str, from_lang: str, to_lang: str) -> str:
-    """Translate source code from one language to another via VibeIR."""
-    return transpile_with_module(source, from_lang, to_lang)[0]
+def transpile(source: str, from_lang: str, to_lang: str, *, module_name: str = "") -> str:
+    """Translate source code from one language to another via VibeIR.
+
+    ``module_name`` is keyword-only and defaults to ``""``; it is forwarded to
+    the parsed module so backends may derive a per-module namespace/identifier.
+    """
+    return transpile_with_module(
+        source, from_lang, to_lang, module_name=module_name
+    )[0]
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +340,9 @@ def _run_batch(args: argparse.Namespace, warned: Set[str]) -> int:
         out_path = output_dir / rel.with_suffix(target_suffix)
         try:
             source = path.read_text(encoding="utf-8")
-            code, module = transpile_with_module(source, args.from_lang, args.to_lang)
+            code, module = transpile_with_module(
+                source, args.from_lang, args.to_lang, module_name=path.stem
+            )
             if args.dump_ir:
                 print(vibeir.dump(module), file=sys.stderr)
             if args.do_format:
@@ -372,8 +386,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(_format_exception(exc, args.input_file), file=sys.stderr)
             return 1
 
+    # stdin has no file identity, so leave the module name empty; a real file
+    # contributes its stem as the module identifier.
+    module_name = "" if use_stdin else Path(args.input_file).stem
     try:
-        code, module = transpile_with_module(source, args.from_lang, args.to_lang)
+        code, module = transpile_with_module(
+            source, args.from_lang, args.to_lang, module_name=module_name
+        )
     except Exception as exc:  # keep CLI failures readable instead of a traceback
         print(_format_exception(exc, label), file=sys.stderr)
         return 1

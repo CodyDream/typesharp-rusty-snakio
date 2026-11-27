@@ -23,15 +23,35 @@ def emit(module: Module) -> str:
 `cli.py` exposes:
 
 ```python
-def transpile(source: str, from_lang: str, to_lang: str) -> str: ...
+def transpile(source: str, from_lang: str, to_lang: str, *, module_name: str = "") -> str: ...
+def transpile_with_module(
+    source: str, from_lang: str, to_lang: str, *, module_name: str = ""
+) -> Tuple[str, Module]: ...
 ```
+
+`module_name` is keyword-only and optional (default `""`), so all existing
+positional calls keep working. When parsing succeeds, `cli` assigns the given
+value to `module.name`. The CLI derives it from the input file stem in
+single-file and batch modes (`Path(path).stem`); stdin mode leaves it empty.
+
+## Module name (bulk builds)
+
+`Module.name: str = ""` is the last field of the dataclass (added at the end so
+existing positional construction stays compatible). It carries an optional
+module identifier, normally the source file stem of the translated unit.
+
+Backends **may** use `module.name` as a namespace / module identifier when
+translating many modules in bulk (for example, to emit a distinct C#
+`namespace`, a Rust `mod`, a C++ `namespace`, or a TypeScript `module` per input
+file). Backends that ignore it keep producing byte-identical output for single
+modules; an empty string means "no name was supplied".
 
 ## Node kinds to support (minimum)
 
 Expression kinds (`vibeir.Expr.kind`):
 - `literal` — `value` is a Python str/int/float/bool/None
 - `ident` — `value` is the identifier name
-- `binary` — `left`, `op`, `right`
+- `binary` — `left`, `op`, `right` (comparison operators include `is` / `is not`, see below)
 - `unary` — `op`, `right`
 - `call` — `target` (Expr), `args` (list of Expr)
 - `field` — `target` (Expr), `value` (field name)
@@ -62,10 +82,26 @@ Statement kinds (`vibeir.Stmt.kind`):
 - `comment` — `comments[0]`
 - `block` — `body`
 - `raw` — `raw`
+- `try` — `body`, `handlers`, `orelse`, `finalbody` (see "Structured statements" below)
+- `raise` — `expr` (may be `None` for a bare re-raise)
+- `assert` — `cond`, `expr` (optional message)
+
+`Stmt` fields (all optional except `kind`): `name`, `vtype`, `expr`, `target`,
+`cond`, `body`, `orelse`, `comments`, `raw`, `mutable`, `handlers`, `finalbody`.
+`handlers` and `finalbody` are appended at the end of the dataclass, so
+`Stmt(kind, ...)` construction from older frontends stays valid.
 
 Comments: `vibeir.Comment(text, style, placement)`; `text` has NO comment marker.
 Frontends must strip markers (`#`, `//`, `/* */`, `///`).
 Backends must emit the correct marker for the target language, preserving `placement`.
+
+Comparison / identity operators: the Python frontend emits the source spelling in
+`Expr.op`: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `is`, `is not`.
+In particular `x is y` and `x is not y` are **not** rewritten to `==` / `!=` in
+the IR; they are ordinary `binary` nodes with `op="is"` / `op="is not"`.
+Backends map them to the target's identity/equality spelling where available.
+Boolean `and` / `or` / `not` are unchanged: `binary(..., "&&"|"||", ...)` and
+`unary(op="!", ...)`. No new `raw` nodes are introduced for any of these.
 
 Types: `vibeir.VType(name, original, args, kind="nominal", members=[])`. Canonical names:
 `void`, `bool`, `int`, `float`, `str`, `list`, `dict`, `any`, or a custom name.
@@ -378,13 +414,67 @@ needed for them.
 - Every old `Expr` now serializes with `"data": {}` and `"cond": null`; ignore them for
   old kinds.
 
+## Structured statements: try / raise / assert
+
+The Python frontend converts exception handling and assertions into structured
+`Stmt` nodes instead of dropping them into `Stmt("raw", ...)`.  Normative schema
+(only existing `Expr`/`Stmt` fields plus the two new `Stmt` fields `handlers`
+and `finalbody` are used):
+
+```
+Stmt(kind="try", body=[Stmt, ...], handlers=[
+        {"type": Expr | None, "name": str | None, "body": [Stmt, ...]},
+        ...
+     ], orelse=[Stmt, ...], finalbody=[Stmt, ...])
+
+Stmt(kind="raise", expr=Expr | None)
+
+Stmt(kind="assert", cond=Expr, expr=Expr | None)
+```
+
+Details:
+
+- `try.body` is the guarded block.  `handlers` is a **list of plain dicts** in
+  source order, one per `except` clause.  Each dict has exactly three keys:
+  - `type`: the converted exception-type expression (`Expr`), or `None` for a
+    bare `except:`.  A tuple type (`except (A, B):`) is an ordinary expression.
+  - `name`: the bound name (`str`) for `except E as e`, otherwise `None`.
+  - `body`: the converted `List[Stmt]` of that handler, recursively converted
+    (nested `try`/`raise`/`assert` inside it become structured nodes too).
+- `orelse` is the `else:` block (`[]` when absent) and `finalbody` is the
+  `finally:` block (`[]` when absent).  A `try` with no handlers at all is a
+  `try`/`finally` form.
+- `raise` with no expression (bare re-raise inside an `except` body) has
+  `expr=None`.  `raise E` / `raise E(...)` store the converted exception
+  expression in `expr`.
+  Optional extension: `raise E from cause` puts the converted `cause` expression
+  in `expr.data["cause"]` (an existing `Expr.data` payload, not a new field).
+- `assert cond` has `expr=None`; `assert cond, message` stores the converted
+  message in `expr`.
+- Comments are preserved on the enclosing statements and inside every clause
+  body, including comments on `except`/`else`/`finally` header lines.
+- `except*` (`ast.TryStar`), `with`, and other constructs outside this schema
+  still use `Stmt("raw", raw=...)` as the last-resort fallback.
+
+### Python-only imports
+
+`from __future__ import annotations` (and any other `from __future__ import ...`)
+is a Python interpreter directive, not a runnable import.  The Python frontend
+does **not** emit an `Import` node for it (and no `Stmt`, since imports are
+hoisted).  Backends should keep their existing stdlib-import filtering as a
+safety net, but no `__future__` import reaches the IR at all.
+
 ## Functions, methods, and entry points
 
-`Param(name, vtype, default)`:
+`Param(name, vtype, default, expr)`:
 - `default: Optional[Expr]` is the default value expression, `None` when absent.
   Example: `def __init__(self, title: str, priority: int = 1)` → param `priority` has
   `default=Expr("literal", value=1)`. Backends emit their native default-argument syntax
   and recursively emit the default expression.
+- `expr: Optional[Expr] = None` holds the initializer of a **module constant** (see
+  "Module constants" below). It is `None` for ordinary parameters and type fields.
+  The field was added at the end of the dataclass, so `Param(name, vtype, default)`
+  construction remains valid.
 
 `Function` has the existing fields plus:
 - `receiver: str = ""` — implicit receiver name (`"self"` or `"cls"`) for methods. The
@@ -402,11 +492,85 @@ needed for them.
 - `is_top_level: bool = False` — unchanged: a synthetic container holding other
   module-level executable statements. Backends keep flattening its body at module level
   (do not define a wrapper function for it).
+- `decorators: List[str] = []` — decorator spellings **without** the leading `@`, in
+  source order (see "Decorators" below).
 
 **`__main__` guard rule (normative):** when the Python frontend sees a module-level
 `if __name__ == "__main__": main()` it does **not** emit a synthetic `__main__` function
 containing the guard. It removes the guard and sets `is_entry=True` on the real
 `Function` named by the call. Backends must never synthesize a guard function from IR.
+
+## Module constants
+
+`Module.constants: List[Param]` (default `[]`) records module-level bindings whose
+right-hand side is a literal or a literal-only container (`List`/`Tuple`/`Set`/`Dict`
+whose elements are themselves simple literals): e.g. `PI = 3.14159`,
+`NAMES = ["a", "b"]`, `TABLE = {"a": 1}`. Each entry has:
+
+```
+Param(
+    name = "<identifier>",
+    vtype = VType | None,   # from an annotation such as `PI: float = 3.14159`
+    expr  = Expr,           # the initializer, converted by the frontend
+    default = None,         # constants never use the parameter default slot
+)
+```
+
+- Both `x = <literal>` and `x: T = <literal>` qualify; the annotated form keeps its
+  `vtype`. Computed values (calls, comprehensions, arithmetic on names, function
+  calls such as `field(...)`, etc.) are **not** constants and stay ordinary statements.
+- A name that is written more than once anywhere in the module (for example an
+  accumulator updated in a loop, `n = 0` followed by `n = n + 1`) is a **variable**,
+  not a constant: it stays an ordinary top-level statement. Backends may render
+  constants as immutable items (`const`/`readonly`), so marking a mutated binding
+  as a constant would make generated programs fail to compile.
+- Repeated module-level writes to the same name contribute only the first binding.
+- **Backward compatibility (normative for the current tree):** the Python frontend
+  mirrors every constant into the synthetic `Function(is_top_level=True)` statement
+  body (and the `module.body` alias) as `Stmt("var", name=..., ...)`, because backends
+  that predate `Module.constants` read module-level code only from `functions`. This
+  keeps existing generated programs running unchanged — e.g. `examples/tinylib.py`'s
+  `PI = 3.14159` still executes identically in every target. A backend gaining native
+  `Module.constants` support must avoid emitting a binding twice: skip a mirrored
+  `var` whose `name` also appears in `Module.constants`.
+
+## Decorators
+
+`Function.decorators: List[str]` and `TypeDecl.decorators: List[str]` (both default
+`[]`) hold decorator spellings without the leading `@`, exactly as written in source:
+`"dataclass"`, `"dataclass(frozen=True)"`, `"runtime_checkable"`, `"staticmethod"`,
+or any custom name. Argument text (e.g. `frozen=True`) is preserved verbatim.
+
+- The legacy `Comment(text="@...", placement="before")` entries are still emitted,
+  since current backends render decorators from comments. New readers should prefer
+  the `decorators` lists.
+- `@runtime_checkable` handling is unchanged: `class X(Protocol)` (with or without
+  that decorator) is still a `TypeDecl(kind="protocol")` whose annotations become
+  duck-typed `VType`s with `Member`s.
+
+### Dataclass fields and `field(...)`
+
+For a `TypeDecl` carrying a `dataclass` decorator, annotated assignments become
+fields (`TypeDecl.fields: List[Param]`) with their defaults:
+
+- `x: int = 3` → `Param(name="x", vtype=int, default=Expr("literal", value=3))`.
+- `x: str = field(default="hi")` → the `field(...)` wrapper is removed; the field's
+  `default` is just `Expr("literal", value="hi")`.
+- `items: list = field(default_factory=list)` (also `dict`, `set`, `tuple`, ...) →
+
+```
+default = Expr(
+    kind = "builtin",
+    value = "default_factory",
+    args  = [ Expr(kind="ident" | "builtin", value="list") ],
+)
+```
+
+  The factory argument is an `ident` for a bare name or a `builtin` expression when
+  the name is a known builtin constructor (`list`, `dict`, `set`, ...); it is never
+  raw source text. `field()` without `default` or `default_factory` contributes no
+  default (`default=None`). Non-dataclass classes keep the previous assignment
+  handling, so existing IR is unaffected.
 
 ## Special-case: print / console output
 

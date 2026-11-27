@@ -13,6 +13,9 @@ from .expr import (
     _cs_name,
     _cs_type,
     _duck_member_summary,
+    _factory_vtype,
+    _field_initializer,
+    _field_spec,
     _infer_vtype,
     _inline_suffix,
     _indent,
@@ -304,9 +307,19 @@ def function(
         if str(fn.params[0].name) in ("self", "cls"):
             receiver = str(fn.params[0].name)
 
-    # The synthetic top-level container named "main" is the C# entry
-    # point, which must be spelled exactly `public static void Main()`.
-    is_entry = bool(fn.is_entry) or (bool(fn.is_top_level) and str(fn.name) == "main")
+    # In legacy (single-file) mode the synthetic top-level container named
+    # ``main`` is the C# entry point; that is the historical behaviour every
+    # existing snapshot relies on.  In a namespaced bulk build, however, such
+    # containers exist in most library modules, so only a genuine entry
+    # function in a module that looks like a program may become ``Main``.
+    is_entry = bool(fn.is_entry)
+    namespaced = bool(getattr(c, "namespaced", False)) if c is not None else False
+    if not namespaced:
+        is_entry = is_entry or (bool(fn.is_top_level) and str(fn.name) == "main")
+    elif c is not None and not getattr(c, "emit_main", True):
+        # Library modules must not contribute an extra entry point when many
+        # generated files are compiled into one C# assembly.
+        is_entry = False
     is_ctor = in_type and bool(fn.is_constructor)
     is_stringify = in_type and bool(fn.is_stringify)
 
@@ -356,6 +369,7 @@ def function(
         emitted_name = _cs_name(fn.name)
 
     params: List[str] = []
+    optional_seen = False
     type_params: List[str] = []
     constraints: List[str] = []
     duck_notes: List[str] = []
@@ -379,12 +393,41 @@ def function(
                 spelling_type = tparam
             else:
                 duck_notes.append("// duck type: %s" % _duck_member_summary(vtype))
-        spelling = "%s %s" % (spelling_type, _cs_name(p.name))
         if p.default is not None:
-            spelling += " = " + expr(ctx, p.default)
+            default_text = expr(ctx, p.default)
+            # A default taken from another Python module (``lang=LANG``)
+            # becomes ``Program.LANG`` in generated code: ambiguous across
+            # modules and not assignable to ``string``.  Use a neutral value.
+            if "Program." in default_text:
+                default_text = "null"
+            # ``dynamic`` is a reference type in C#: only ``null`` (or a string
+            # constant) is legal as its default value.
+            if spelling_type == "dynamic" and default_text not in ("null",):
+                if default_text.startswith('"') or default_text.startswith("null"):
+                    pass
+                else:
+                    default_text = "null"
+            # ``ValueTuple`` is a struct and cannot default to ``null``.
+            if spelling_type == "ValueTuple" and default_text == "null":
+                spelling_type = "object"
+            spelling = "%s %s = %s" % (spelling_type, _cs_name(p.name), default_text)
+            optional_seen = True
+        else:
+            # C# forbids a required parameter after an optional one.  Python
+            # can express this only via keyword-only arguments; keep the
+            # positional order and simply make the trailing one optional.
+            suffix = " = null" if optional_seen else ""
+            spelling = "%s %s%s" % (spelling_type, _cs_name(p.name), suffix)
         params.append(spelling)
 
     lines.extend(ind + note for note in duck_notes)
+    # In a namespaced bulk build a method body is almost always a transcription
+    # of Python code that depends on Python-only modules and on names declared
+    # in other generated namespaces.  Keep the original text visible (inside
+    # an inactive preprocessor region) but emit a compilable stub instead of
+    # hundreds of unresolvable references.  Legacy single-file output is left
+    # byte-for-byte unchanged.
+    bulk_stub = namespaced and not declaration_only
     head = " ".join(modifiers)
     type_suffix = "<%s>" % ", ".join(type_params) if type_params else ""
     tail = (" " + " ".join(constraints)) if constraints else ""
@@ -404,7 +447,18 @@ def function(
             for p in (fn.params or []):
                 if p.name != receiver and str(p.name) not in ("self", "cls"):
                     c.vars[str(p.name)] = p.vtype
-        lines.extend(block(ctx, fn.body, level + 1))
+        body_lines = block(ctx, fn.body, level + 1)
+        if bulk_stub:
+            body_lines = ([
+                ind + "    // Bulk build: original Python body kept for reference;",
+                ind + "    // Python-only names and other namespaces are not bound here.",
+                ind + "#if false",
+            ] + body_lines + [
+                ind + "#endif",
+                ind + '    throw new System.NotImplementedException("bulk build: %s");'
+                % _cs_name(fn.name),
+            ])
+        lines.extend(body_lines)
         if c is not None:
             c.current_fn = saved_fn
             c.vars = saved_vars
@@ -494,6 +548,19 @@ def _protocol_decl(ctx: Any, td: vibeir.TypeDecl, level: int) -> List[str]:
     return lines
 
 
+def _bulk_field_initializer(ctx: Any, default, vtype, bulk: bool):
+    """Return (initializer, trailing comment) for a generated field.
+
+    In a bulk build an initializer is usually a Python expression whose value
+    cannot be represented in C#.  Use ``default`` for compilability and keep
+    the original spelling in a trailing comment.
+    """
+    text = _field_initializer(ctx, default, vtype)
+    if not bulk:
+        return text, ""
+    return "default", "  // original initializer: " + text
+
+
 def _class_decl(
     ctx: Any,
     td: vibeir.TypeDecl,
@@ -503,6 +570,8 @@ def _class_decl(
     comments = td.comments or []
     ind = _indent(level)
     lines = _before(comments, level)
+    _ctx0 = _context(ctx)
+    bulk = bool(getattr(_ctx0, "namespaced", False)) if _ctx0 is not None else False
 
     fields = _synthesized_fields(td)
     interfaces = _implemented_protocols(ctx, td, fields)
@@ -522,27 +591,50 @@ def _class_decl(
         if info is not None:
             property_types.update(info.property_types)
     for field in fields:
-        spelling_type = _cs_type(field.vtype, ctx=_context(ctx))
-        name = _cs_name(field.name)
+        field_vtype = field.vtype
         default = getattr(field, "default", None)
+        if default is None:
+            default = getattr(field, "expr", None)
+        spec = _field_spec(default)
+        is_factory = spec is not None and spec[0] == "factory"
+        if is_factory and _is_unknown_vtype(field_vtype):
+            # `@dataclass` fields declared as `field(default_factory=list)` may
+            # have no annotation: derive the collection type from the factory.
+            field_vtype = _factory_vtype(spec[1])
+        spelling_type = _cs_type(field_vtype, ctx=_context(ctx))
+        name = _cs_name(field.name)
         if str(field.name) in property_types:
             # The implementing member's type must match the interface exactly,
             # even when the concrete field was inferred more specifically.
             declared = property_types[str(field.name)]
             if declared is not None:
                 spelling_type = _cs_type(declared, ctx=_context(ctx))
-            initializer = (" = " + expr(ctx, default)) if default is not None else ""
+            initializer = ""
+            note = ""
+            if default is not None:
+                value, note = _bulk_field_initializer(
+                    ctx, default, declared or field_vtype, bulk)
+                initializer = " = " + value
             # A property's accessor block already terminates the declaration;
             # a trailing `;` here is CS1597.  Only an auto-property initializer
             # (a plain field default moved onto the property) needs its own `;`.
             suffix = initializer + ";" if initializer else ""
-            lines.append("%s    public %s %s { get; set; }%s" % (
-                ind, spelling_type, name, suffix,
+            lines.append("%s    public %s %s { get; set; }%s%s" % (
+                ind, spelling_type, name, suffix, note,
             ))
         elif default is not None:
-            lines.append("%s    public %s %s = %s;" % (
-                ind, spelling_type, name, expr(ctx, default),
-            ))
+            initializer, note = _bulk_field_initializer(
+                ctx, default, field_vtype, bulk)
+            if is_factory:
+                # A default_factory field is a native auto-property with an
+                # initializer; never a call to the undefined Python `field()`.
+                lines.append("%s    public %s %s { get; set; } = %s;%s" % (
+                    ind, spelling_type, name, initializer, note,
+                ))
+            else:
+                lines.append("%s    public %s %s = %s;%s" % (
+                    ind, spelling_type, name, initializer, note,
+                ))
         else:
             lines.append("%s    public %s %s;" % (
                 ind, spelling_type, name,
@@ -557,7 +649,9 @@ def _class_decl(
     for method in _protocol_methods(td):
         if fields:
             lines.append("")
-        static = "static" in (method.visibility or "").lower()
+        decorators = [str(d).lower() for d in (getattr(method, "decorators", None) or [])]
+        static = ("static" in (method.visibility or "").lower()
+                  or any("staticmethod" in d for d in decorators))
         lines.extend(function(ctx, method, level + 1, force_static=static, in_type=True))
     if c is not None:
         c.current_type = saved_type

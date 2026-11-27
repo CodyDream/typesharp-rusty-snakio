@@ -6,20 +6,84 @@ produce lists of lines that the module assembler places with blank separators.
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 from vibeir import Comment, Expr, Function, Import, Param, TypeDecl
 
 from .expr import (
     _annotate,
+    _factory_name,
     _ir_get,
     _is_decl_member,
+    _is_factory_default,
     _iter_decl_members,
     _literal,
     _member_name,
     _name,
     _param_name,
+    _unquote,
 )
+
+
+# Decorators that have a faithful Python spelling.  They may arrive as real
+# ``decorators`` entries (newer IR) or as source before-comments (older IR);
+# unknown comments stay comments and are never upgraded blindly.
+_DECORATORS = frozenset({
+    "dataclass", "runtime_checkable", "staticmethod", "classmethod",
+    "property", "abstractmethod",
+})
+_DECO_RE = re.compile(r"^@?([A-Za-z_][A-Za-z0-9_.]*)")
+
+
+def _decorator_name(text: object) -> str:
+    match = _DECO_RE.match(str(text if text is not None else "").strip())
+    return match.group(1) if match else ""
+
+
+def _decorator_texts(node: Any) -> List[str]:
+    """Known decorator lines (including ``@``) declared on an IR node."""
+    out: List[str] = []
+    seen = set()
+
+    def add(raw: object) -> None:
+        text = raw if isinstance(raw, str) else ""
+        if not text:
+            return
+        text = text.strip()
+        if not text.startswith("@"):
+            text = "@" + text
+        name = _decorator_name(text)
+        if name in _DECORATORS and name not in seen:
+            seen.add(name)
+            out.append(text)
+
+    for raw in (_ir_get(node, "decorators", None) or []):
+        if isinstance(raw, Comment):
+            add(raw.text)
+        elif isinstance(raw, Expr):
+            add(raw.raw or str(raw.value or ""))
+        else:
+            add(raw)
+    for c in (_ir_get(node, "comments", None) or []):
+        if _ir_get(c, "placement", "") == "before":
+            add(_unquote(_ir_get(c, "text", "")))
+    return out
+
+
+def _visible_comments(node: Any, drop_protocol: bool = False) -> List[Comment]:
+    """Comments to echo, without the decorators already rendered as syntax."""
+    out: List[Comment] = []
+    for c in (_ir_get(node, "comments", None) or []):
+        if _ir_get(c, "placement", "") == "before":
+            text = (_unquote(_ir_get(c, "text", "")) or "").strip()
+            if _decorator_name(text) in _DECORATORS:
+                continue
+            if drop_protocol and (
+                    text == "extends Protocol" or (
+                        text.startswith("extends ") and "protocol" in text.lower())):
+                continue
+        out.append(c)
+    return out
 
 
 def protocol_decl_info(decl: TypeDecl) -> Tuple[bool, List[Comment]]:
@@ -30,17 +94,23 @@ def protocol_decl_info(decl: TypeDecl) -> Tuple[bool, List[Comment]]:
     decorator/class base instead of echoing them as comments.
     """
     runtime_checkable = bool(getattr(decl, "runtime_checkable", False))
-    visible: List[Comment] = []
-    for c in decl.comments or []:
-        text = (c.text or "").strip()
-        if "runtime_checkable" in text:
-            runtime_checkable = True
-            continue
-        if text == "extends Protocol" or (
-                text.startswith("extends ") and "protocol" in text.lower()):
-            continue
-        visible.append(c)
-    return runtime_checkable, visible
+    if any("runtime_checkable" in d for d in _decorator_texts(decl)):
+        runtime_checkable = True
+    return runtime_checkable, _visible_comments(decl, drop_protocol=True)
+
+
+def _factory_render(em: Any, node: Any, is_dataclass: bool) -> str:
+    """Render a ``default_factory`` default in a class field."""
+    expr = Expr(**node) if isinstance(node, dict) else node
+    factory = _factory_name(em, expr)
+    if is_dataclass:
+        return "field(default_factory=%s)" % factory
+    plain = {
+        "list": "[]", "vec": "[]", "array": "[]", "slice": "[]",
+        "set": "set()", "hashset": "set()", "dict": "{}",
+        "map": "{}", "hashmap": "{}", "tuple": "()",
+    }
+    return plain.get(factory.lower(), factory + "()")
 
 
 def _render_default(em, default) -> str:
@@ -52,6 +122,8 @@ def _render_default(em, default) -> str:
     """
     if default is None:
         return ""
+    if _is_factory_default(default):
+        return _factory_render(self, default, False)
     if isinstance(default, Expr):
         return em.expr(default)
     if isinstance(default, dict) and "kind" in default:
@@ -69,7 +141,7 @@ def _render_default(em, default) -> str:
 # known-module set lets us rewrite those to ``from X import Y`` without
 # touching ordinary module paths (``import os.path`` stays an ``import``).
 _KNOWN_MODULES = frozenset({
-    "typing", "collections", "abc", "dataclasses", "enum", "pathlib",
+    "__future__", "typing", "collections", "abc", "dataclasses", "enum", "pathlib",
     "os", "sys", "math", "re", "json", "unittest", "asyncio",
     "functools", "itertools",
 })
@@ -174,17 +246,22 @@ class DeclMixin:
             name = "__init__"
         elif fn.is_stringify and name != "__str__":
             name = "__str__"
-        lines = [" " * indent + "%sdef %s(%s)%s:" % (
-            prefix, name, ", ".join(pieces), ret)]
+        lines = [" " * indent + deco for deco in _decorator_texts(fn)]
+        lines.append(" " * indent + "%sdef %s(%s)%s:" % (
+            prefix, name, ", ".join(pieces), ret))
         lines.extend(self.body_lines(fn.body, indent + 4))
         return lines
 
-    def field_lines(self, field, indent: int) -> List[str]:
+    def field_lines(self, field, indent: int, is_dataclass: bool = False) -> List[str]:
         """One class-body line for a field, including its default initializer."""
         vtype = _ir_get(field, "vtype", None)
         annotation = _annotate(self, vtype) if vtype else "Any"
         line = " " * indent + "%s: %s" % (_name(_member_name(field)), annotation)
-        default = _render_default(self, _ir_get(field, "default", None))
+        default_node = _ir_get(field, "default", None)
+        if _is_factory_default(default_node):
+            default = _factory_render(self, default_node, is_dataclass)
+        else:
+            default = _render_default(self, default_node)
         if default:
             line += " = " + default
         return [line]
@@ -234,18 +311,20 @@ class DeclMixin:
         prefix = "async " if _ir_get(fn, "is_async", False) else ""
         line = " " * indent + "%sdef %s(%s)%s: ..." % (
             prefix, _name(_member_name(fn)), ", ".join(pieces), ret)
-        return self.decorate(_ir_get(fn, "comments", None), [line], indent)
+        return self.decorate(_visible_comments(fn), [line], indent)
 
     def type_lines(self, decl: TypeDecl, indent: int) -> List[str]:
         pad = " " * indent
         inner = " " * (indent + 4)
         name = _name(_member_name(decl))
         kind = (decl.kind or "class").lower()
+        decorators = _decorator_texts(decl)
         if kind == "protocol":
             runtime_checkable, _ = protocol_decl_info(decl)
-            lines = []
-            if runtime_checkable:
-                lines.append(pad + "@runtime_checkable")
+            if (runtime_checkable
+                    and not any("runtime_checkable" in d for d in decorators)):
+                decorators.insert(0, "@runtime_checkable")
+            lines = [" " * indent + d for d in decorators]
             lines.append(pad + "class %s(Protocol):" % name)
             body: List[str] = self.protocol_attribute_lines(decl, indent + 4)
             seen_methods = set()
@@ -266,7 +345,9 @@ class DeclMixin:
                 body.append(inner + "pass")
             lines.extend(body)
             return lines
-        lines = [pad + "class %s:" % name]
+        is_dataclass = any("dataclass" in d for d in decorators)
+        lines = [" " * indent + d for d in decorators]
+        lines.append(pad + "class %s:" % name)
         body: List[str] = []
         match kind:
             case "enum":
@@ -283,7 +364,7 @@ class DeclMixin:
                     if not fname or fname in declared:
                         continue
                     declared.add(fname)
-                    body.extend(self.field_lines(f, indent + 4))
+                    body.extend(self.field_lines(f, indent + 4, is_dataclass))
                 for member in _iter_decl_members(decl):
                     if _ir_get(member, "is_method", False):
                         continue
@@ -291,7 +372,7 @@ class DeclMixin:
                     if not fname or fname in declared:
                         continue
                     declared.add(fname)
-                    body.extend(self.field_lines(member, indent + 4))
+                    body.extend(self.field_lines(member, indent + 4, is_dataclass))
                 for method in decl.methods or []:
                     if _is_decl_member(method):
                         continue  # structural metadata, not a Python method

@@ -50,6 +50,11 @@ class Context:
         self.current_type: Optional[vibeir.TypeDecl] = None
         self.expected_vtype: Optional[vibeir.VType] = None
         self.print_types: Optional[_PrintTypes] = None
+        # Filled in by emit(): module constants (so identifiers resolve to the
+        # generated static fields from any class) and whether this module is a
+        # program that should expose a ``Main`` entry point.
+        self.constants: Dict[str, Optional[vibeir.VType]] = {}
+        self.emit_main: bool = True
         for fn in (module.functions if module else []) or []:
             self.functions[fn.name] = fn
         for td in (module.types if module else []) or []:
@@ -121,6 +126,81 @@ def _inline_suffix(comments: Optional[List[vibeir.Comment]]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Raw source safety
+# ---------------------------------------------------------------------------
+# Some frontends (notably Python) fall back to ``Expr("raw")`` /
+# ``Stmt("raw")`` for constructs the IR cannot represent.  Emitting that text
+# verbatim makes the target parser choke on the *source* language's grammar.
+# Raw snippets from a genuine target-language frontend stay untouched.
+
+_PY_SOURCE_LANGS = frozenset({"python", "py", "python3"})
+_TARGET_SOURCE_LANGS = frozenset({
+    "csharp", "c#", "cs", "rust", "rs", "cpp", "c++", "c",
+    "typescript", "ts", "javascript", "js",
+})
+
+# Defensive markers for raw text whose origin is not recorded on the Module.
+# Kept deliberately narrow so target-language snippets are never mistaken for
+# Python merely because they contain, say, a ``class`` keyword.
+_PY_RAW_LINE_PATTERNS = (
+    re.compile(r"^\s*(?:async\s+)?def\s+\w+"),
+    re.compile(r"^\s*class\s+\w+"),
+    re.compile(r"^\s*with\s+"),
+    re.compile(r"^\s*match\s+.*:\s*$"),
+    re.compile(r"^\s*(?:global|nonlocal)\s+\w+"),
+    re.compile(r"^\s*(?:elif|except|finally)\b"),
+    re.compile(r":\s*$"),
+)
+
+
+def _raw_source_lang(ctx: Any) -> str:
+    """Source language recorded on the module, if a real context is present."""
+    c = _context(ctx)
+    module = getattr(c, "module", None) if c is not None else None
+    return str(getattr(module, "source_lang", "") or "").strip().lower()
+
+
+def _looks_like_python_raw(text: Any) -> bool:
+    """True when raw text still contains unmistakable Python-only syntax."""
+    for line in str(text or "").splitlines():
+        if any(pattern.search(line) for pattern in _PY_RAW_LINE_PATTERNS):
+            return True
+    return False
+
+
+def _python_raw(ctx: Any, text: Any) -> bool:
+    """Whether *text* must be commented out instead of emitted as C# code."""
+    lang = _raw_source_lang(ctx)
+    if lang in _TARGET_SOURCE_LANGS:
+        return False
+    if lang in _PY_SOURCE_LANGS:
+        return True
+    return _looks_like_python_raw(text)
+
+
+def _raw_comment_lines(text: Any, level: int) -> List[str]:
+    """Render raw source as safe ``//`` comment lines at *level*."""
+    return [
+        _indent(level) + "// " + line
+        for line in str(text or "").splitlines()
+    ]
+
+
+def _commented_raw_expr(text: Any) -> str:
+    """Inline comment plus a neutral value, valid in almost every C# context."""
+    # Flatten newlines (a block comment cannot be interrupted safely here) and
+    # defuse any accidental comment terminator in the original source text.
+    body = " ".join(str(text or "").splitlines()).replace("*/", "* /")
+    return "/* %s */ null" % body
+
+
+def _raw_expr(ctx: Any, node: vibeir.Expr) -> str:
+    """Emit a raw expression, neutralising Python source snippets."""
+    text = getattr(node, "raw", "") or ""
+    return _commented_raw_expr(text) if _python_raw(ctx, text) else text
+
+
+# ---------------------------------------------------------------------------
 # Names
 # ---------------------------------------------------------------------------
 
@@ -169,6 +249,34 @@ _CS_BUILTINS = {
 
 _GENERIC_RE = re.compile(r"^([A-Za-z_]\w*)\[(.+)\]$", re.S)
 
+# Extra head spellings understood by the C# backend.  Python annotations use
+# ``Set``/``Optional``/``Sequence`` where C# spells the collection differently,
+# so normalise them to the same canonical heads that ``vibeir._TYPE_MAP`` uses.
+_CS_TYPE_ALIASES = {
+    "set": "set", "tuple": "tuple",
+    "optional": "optional", "nullable": "optional",
+    "sequence": "list", "iterable": "list", "collection": "list",
+    "mapping": "dict",
+}
+
+# C# value types: ``Optional<T>`` needs a ``?`` for these, but reference types
+# are already nullable and must not gain one.
+_CS_VALUE_TYPES = frozenset({"bool", "int", "float", "double", "char", "decimal"})
+
+
+def _strip_type_quotes(text: Any) -> str:
+    """Remove forward-reference quoting from an annotation spelling.
+
+    Python frontends spell forward references as ``'VType'`` or ``"Member"``;
+    those quotes are source syntax, not part of the C# type name.  Applied to
+    every type spelling before it reaches the renderer, including generic
+    arguments such as ``List['VType']``.
+    """
+    value = str(text or "").strip()
+    while len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+        value = value[1:-1].strip()
+    return value
+
 
 def _split_generics(text: str) -> List[str]:
     """Split ``A, B<C>`` at top-level commas (no external parser)."""
@@ -195,26 +303,28 @@ def _generic_args(vtype: Optional[vibeir.VType]) -> List[vibeir.VType]:
         return []
     if vtype.args:
         return list(vtype.args)
-    raw = (vtype.name or vtype.original or "").strip()
+    raw = _strip_type_quotes(vtype.name or vtype.original)
     match = _GENERIC_RE.match(raw)
     if not match:
         return []
-    parsed = [vibeir.parse_type(p) for p in _split_generics(match.group(2))]
+    parsed = [vibeir.parse_type(_strip_type_quotes(p))
+              for p in _split_generics(match.group(2))]
     return [p for p in parsed if p is not None]  # type: ignore[misc]
 
 
 def _canon(vtype: Optional[vibeir.VType]) -> str:
     if vtype is None:
         return "any"
-    raw = (vtype.name or vtype.original or "any").strip()
+    raw = _strip_type_quotes(vtype.name or vtype.original or "any")
     base = raw.lower().replace("std::", "").replace("system.", "")
-    canonical = vibeir._TYPE_MAP.get(base, raw)
+    canonical = _CS_TYPE_ALIASES.get(base, vibeir._TYPE_MAP.get(base, raw))
     # parse_type() only understands angle brackets; PEP 585 spellings such as
-    # ``list[Task]`` arrive with their argument embedded in the name.
+    # ``list[Task]`` (and quoted forward refs like ``List['VType']``) arrive
+    # with their argument embedded in the name.
     match = _GENERIC_RE.match(canonical)
     if match:
-        head = match.group(1)
-        return vibeir._TYPE_MAP.get(head.lower(), head)
+        head = _strip_type_quotes(match.group(1)).lower()
+        return _CS_TYPE_ALIASES.get(head, vibeir._TYPE_MAP.get(head, match.group(1)))
     return canonical
 
 
@@ -439,8 +549,110 @@ def _has_vtype_kind(module: vibeir.Module, kind: str) -> bool:
                for v in found)
 
 
+def _normalize_type_text(raw: Any) -> str:
+    """Rewrite Python-only type spellings into renderer-friendly ones.
+
+    The frontend preserves annotation text verbatim in ``VType.name``.  Several
+    spellings have no direct C# counterpart and would otherwise leak raw Python
+    syntax (``Callable[[A, B], R]``, ``Tuple[str, ...]``, ``A | None``) into the
+    generated source.  Rewrite them into spellings ``_cs_type`` already knows:
+
+    * ``Callable[[A, B], R]`` -> ``Func[A, B, R]`` (up to 15 inputs),
+    * ``Tuple[str, ...]``     -> ``Tuple[str]`` (the ellipsis is dropped),
+    * ``T | None``            -> ``T`` (C# reference types are nullable),
+    * ``Any`` inside a type argument is canonicalised later as ``object``.
+    """
+    text = _strip_type_quotes(raw).strip()
+    if " | " in text:
+        parts = [p.strip() for p in text.split(" | ")]
+        usable = [p for p in parts
+                  if p.lower() not in ("none", "nonetype", "null", "void")]
+        if len(usable) != 1:
+            return "dynamic"
+        text = usable[0]
+    match = _GENERIC_RE.match(text)
+    if not match:
+        return text
+    head, inner = match.group(1), match.group(2)
+    args = _split_generics(inner)
+    if head.lower() == "callable" and len(args) >= 2 and args[0].startswith("["):
+        # Python groups callable inputs in a nested list: [[A, B], R].
+        inputs = _split_generics(args[0][1:-1].strip())
+        if inputs == ["..."]:
+            inputs = []
+        args = inputs + args[1:]
+        head = "Func"
+        if len(args) > 16:  # System.Func<T1..T15, TResult> is the largest one.
+            return "dynamic"
+    normalized = []
+    for arg in args:
+        if arg.strip() == "...":
+            continue  # variadic tuple / callable marker has no C# type
+        normalized.append(_normalize_type_text(arg))
+    if not normalized:
+        return head
+    return "%s[%s]" % (head, ", ".join(normalized))
+
+
+def _collapse_long_valuetuples(text: str) -> str:
+    """C# ``ValueTuple`` tops out at seven elements; use an array beyond that."""
+    while True:
+        replaced = False
+        for match in reversed(list(re.finditer(r"ValueTuple<", text))):
+            start = match.end()
+            depth = 1
+            end = -1
+            for index in range(start, len(text)):
+                if text[index] == "<":
+                    depth += 1
+                elif text[index] == ">":
+                    depth -= 1
+                    if depth == 0:
+                        end = index
+                        break
+            if end < 0:
+                continue
+            if len(_split_generics(text[start:end])) > 7:
+                text = text[:match.start()] + "object[]" + text[end + 1:]
+                replaced = True
+                break
+        if not replaced:
+            return text
+
+
+def _sanitize_cs_type(text: str) -> str:
+    """Replace Python-only type names that have no C# namesake.
+
+    VibeIR node classes are emitted as plain global classes (not inside a
+    ``vibeir`` namespace), so a source spelling such as ``vibeir.Expr`` must
+    lose its module prefix.  Python standard-library types are untyped in the
+    generated program and become ``dynamic``.
+    """
+    text = re.sub(r"\b(?:vibeir|ir)\.(?=[A-Za-z_])", "", text)
+    text = re.sub(r"\b(?:ast|re|tokenize|argparse|pathlib|typing|collections)\."
+                  r"[A-Za-z_]\w*", "dynamic", text)
+    text = text.replace("BaseException", "Exception")
+    text = re.sub(r"\bIterator<", "System.Collections.Generic.IEnumerable<", text)
+    text = re.sub(r"\btype\b", "System.Type", text)
+    # A few Python annotations name a helper/builtin instead of a type.  They
+    # are untyped values in the generated program, not resolvable C# types.
+    def neutral(match):
+        name = match.group(0)
+        if (name.startswith("_") and len(name) > 1 and name[1].islower()) \
+                or name in ("splitlines",):
+            return "dynamic"
+        return name
+    text = re.sub(r"\b_?[A-Za-z]\w*", neutral, text)
+    return _collapse_long_valuetuples(text)
+
+
 def _cs_type(vtype: Optional[vibeir.VType], fallback: str = "object",
              ctx: Any = None) -> str:
+    return _sanitize_cs_type(_cs_type_raw(vtype, fallback=fallback, ctx=ctx))
+
+
+def _cs_type_raw(vtype: Optional[vibeir.VType], fallback: str = "object",
+                 ctx: Any = None) -> str:
     if vtype is None:
         return fallback
     kind = str(getattr(vtype, "kind", "nominal") or "nominal").lower()
@@ -452,8 +664,21 @@ def _cs_type(vtype: Optional[vibeir.VType], fallback: str = "object",
         # A matching protocol becomes its interface; otherwise fall back to
         # dynamic dispatch (the member names survive in a source comment).
         return protocol.cs_name if protocol is not None else "dynamic"
+    # Python-only annotation spellings must never reach the renderer as code.
+    raw = _strip_type_quotes(vtype.name or vtype.original or "")
+    normalized = _normalize_type_text(raw)
+    if normalized != raw:
+        vtype = vibeir.VType(name=normalized, original=normalized, args=[])
     name = _canon(vtype)
     args = _generic_args(vtype)
+    if name in ("optional", "nullable"):
+        # Python's ``Optional[T]`` has no C# namesake.  Reference types are
+        # nullable already; value types gain a ``?`` so ``null`` remains valid.
+        inner = args[0] if args else None
+        if inner is None:
+            return "dynamic"
+        text = _cs_type(inner, ctx=ctx)
+        return (text + "?") if _canon(inner) in _CS_VALUE_TYPES else text
     if name == "list":
         # An element type that cannot be inferred becomes ``dynamic`` (never
         # ``object``): operators must keep working on collection elements.
@@ -554,7 +779,13 @@ def _infer_vtype(ctx: Any, node: Optional[vibeir.Expr],
                 return vibeir.dynamic_type()
             return None
         if node.kind == "ident":
-            return c.vars.get(node.value) if c else None
+            if c is None:
+                return None
+            if node.value in c.vars:
+                return c.vars[node.value]
+            # Module constants are emitted as static fields; their inferred
+            # type is useful for membership tests such as ``x in CONSTANT``.
+            return c.constants.get(node.value)
         if node.kind == "field":
             if c and node.value in c.fields:
                 return c.fields[node.value]
@@ -583,6 +814,12 @@ def _infer_vtype(ctx: Any, node: Optional[vibeir.Expr],
             name = target.value if target and target.kind == "ident" else (
                 target.value if target and target.kind == "field" else ""
             )
+            if str(name or "").lower() in _FIELD_NAMES:
+                spec = _field_spec(node)
+                if spec is not None:
+                    kind, value, _kwargs = spec
+                    return (_factory_vtype(value) if kind == "factory"
+                            else infer(value))
             if c:
                 fn = c.functions.get(name) or c.methods.get(name)
                 if fn is not None:
@@ -592,6 +829,33 @@ def _infer_vtype(ctx: Any, node: Optional[vibeir.Expr],
                 return vibeir.parse_type(name)
         if node.kind == "builtin":
             name = str(node.value or "").lower()
+            if name in _FIELD_NAMES:
+                spec = _field_spec(node)
+                if spec is not None:
+                    kind, value, _kwargs = spec
+                    return (_factory_vtype(value) if kind == "factory"
+                            else infer(value))
+            if name in ("set", "frozenset"):
+                return _vtype("set", [_merge_vtypes([infer(a) for a in node.args])])
+            if name == "dict":
+                keys: List[Optional[vibeir.VType]] = []
+                vals: List[Optional[vibeir.VType]] = []
+                for arg in node.args:
+                    if arg.kind == "binary" and arg.op == ":":
+                        keys.append(infer(arg.left))
+                        vals.append(infer(arg.right))
+                    else:
+                        keys.append(vibeir.dynamic_type())
+                        vals.append(infer(arg))
+                return _vtype("dict", [_merge_vtypes(keys), _merge_vtypes(vals)])
+            if name == "tuple":
+                return _vtype("tuple", [_merge_vtypes([infer(a) for a in node.args])])
+            if name in ("keys", "values"):
+                # %.Keys / %.Values have native Contains but not ContainsKey.
+                return _vtype("set")
+            if name == "items":
+                # Rendered as the dictionary itself; no safe Contains member.
+                return None
             if name == "len":
                 return _vtype("int")
             if name in ("str", "repr", "ascii"):
@@ -610,8 +874,12 @@ def _infer_vtype(ctx: Any, node: Optional[vibeir.Expr],
                 return infer(node.target)
         if node.kind == "binary":
             op = str(node.op or "")
+            if op in ("and", "or"):
+                # Python's boolean operators return an operand, so merging the
+                # operand types narrows containers written as ``x or []``.
+                return _merge_vtypes([infer(node.left), infer(node.right)])
             if op in ("==", "!=", "===", "!==", "<", ">", "<=", ">=",
-                      "and", "or", "is", "is not", "in", "not in"):
+                      "is", "is not", "in", "not in"):
                 return _vtype("bool")
             if op in (":", "="):
                 return infer(node.right)
@@ -840,6 +1108,12 @@ def _iter_stmts(stmts: Optional[List[vibeir.Stmt]]):
         yield stmt
         yield from _iter_stmts(getattr(stmt, "body", None))
         yield from _iter_stmts(getattr(stmt, "orelse", None))
+        yield from _iter_stmts(getattr(stmt, "finalbody", None))
+        for handler in (getattr(stmt, "handlers", None) or []):
+            if isinstance(handler, dict):
+                yield from _iter_stmts(handler.get("body"))
+            else:
+                yield from _iter_stmts(getattr(handler, "body", None))
 
 
 def _synthesized_fields(td: vibeir.TypeDecl) -> List[vibeir.Param]:
@@ -1090,20 +1364,72 @@ def _literal(_ctx: Any, node: vibeir.Expr) -> str:
             return _cs_string(str(value))
 
 
-def _ident(_ctx: Any, node: vibeir.Expr) -> str:
+def _ident(ctx: Any, node: vibeir.Expr) -> str:
     name = str(node.value or "")
     # Python's implicit receiver becomes C#'s ``this``; no ``self.`` may leak.
     if name in ("self", "cls"):
         return "this"
+    c = _context(ctx)
+    if (c is not None and name in c.constants
+            and name not in c.vars and name not in c.fields):
+        # Module constants live on Program, so every class can reach them.
+        return "Program." + _cs_name(name)
     return _cs_name(name)
 
 
+def _comment_text(text: Any) -> str:
+    """Flatten *text* into a single-line, terminator-safe C# comment body."""
+    return (" ".join(str(text or "").splitlines())
+            .replace("*/", "* /").replace(" in ", " within "))
+
+
+def _membership(ctx: Any, node: vibeir.Expr, negate: bool) -> str:
+    """Render Python ``item in container`` as a native C# membership test.
+
+    ``list`` / ``set`` / ``string`` containers expose ``Contains`` and
+    dictionaries expose ``ContainsKey``.  A tuple literal is turned into an
+    object array so LINQ can search it.  When the container type cannot be
+    narrowed, emit a short helper note plus ``false`` rather than leaking the
+    Python ``in`` token (which is a syntax error in C#).
+    """
+    item = expr(ctx, node.left)
+    container_node = node.right
+    container = expr(ctx, container_node)
+    rendered = ""
+
+    if isinstance(container_node, vibeir.Expr) and container_node.kind == "new":
+        spelling = str(container_node.value or "").strip().lower()
+        if spelling == "tuple":
+            values = ", ".join(expr(ctx, a) for a in (container_node.args or []))
+            rendered = ("System.Linq.Enumerable.Contains<object>(new object[] { %s }, %s)"
+                        % (values, item))
+        elif spelling == "dict":
+            rendered = "%s.ContainsKey(%s)" % (container, item)
+        elif spelling in ("list", "set"):
+            rendered = "%s.Contains(%s)" % (container, item)
+
+    if not rendered:
+        canonical = _canon(_infer_vtype(ctx, container_node))
+        if canonical == "dict":
+            rendered = "%s.ContainsKey(%s)" % (container, item)
+        elif canonical in ("list", "set", "str"):
+            rendered = "%s.Contains(%s)" % (container, item)
+
+    if not rendered:
+        note = _comment_text(container) or "?"
+        rendered = "/* membership helper: %s */ false" % note
+    return "!(%s)" % rendered if negate else "(%s)" % rendered
+
+
 def _binary(ctx: Any, node: vibeir.Expr) -> str:
+    op = str(node.op or "").strip().lower()
+    if op in ("in", "not in"):
+        return _membership(ctx, node, negate=(op == "not in"))
     left = expr(ctx, node.left)
     right = expr(ctx, node.right)
-    if node.op == "**":
+    if op == "**":
         return "Math.Pow(%s, %s)" % (left, right)
-    op = _BINARY_OPS.get(node.op, node.op)
+    op = _BINARY_OPS.get(op, op)
     return "(%s %s %s)" % (left, op, right)
 
 
@@ -1174,6 +1500,20 @@ def _resolve_constructor(ctx: Any, name: str) -> Optional[vibeir.Function]:
     return next((m for m in td.methods or [] if m.is_constructor), None)
 
 
+def _append_star_comments(ctx: Any, stars: Any, parts: List[str]) -> None:
+    """Keep ``**kwargs`` visible without creating an empty argument slot.
+
+    A comment-only item in an argument list makes C# report CS0839 (argument
+    missing), so attach the note to a real value instead.
+    """
+    for star in stars or []:
+        note = "/* **kwargs %s */" % _comment_text(expr(ctx, star))
+        if parts:
+            parts[-1] = parts[-1] + " " + note
+        else:
+            parts.append(note + " null")
+
+
 def _render_args(ctx: Any, node: vibeir.Expr,
                  params: Optional[List[vibeir.Param]] = None) -> str:
     positional, kwargs, stars = _split_args(node)
@@ -1183,29 +1523,28 @@ def _render_args(ctx: Any, node: vibeir.Expr,
         names = names[1:]
 
     expected = names[len(parts):len(parts) + len(kwargs)]
-    ordered = bool(kwargs) and set(expected) == set(kwargs)
-    if kwargs:
-        items = list(kwargs.items())
-        if ordered:
-            by_name = dict(items)
-            items = [(n, by_name[n]) for n in expected] + [
-                (n, v) for n, v in items if n not in expected
-            ]
-        else:
-            # No named-argument position is safe: keep the values and explain.
-            parts.append("/* keyword arguments reordered: %s */" % " ".join(
-                "%s %s" % (n, expr(ctx, v)) for n, v in items
-            ))
-        for name, value in items:
-            parts.append("%s: %s" % (_cs_name(name), expr(ctx, value)))
-    for star in stars:
-        parts.append("/* **kwargs %s */" % expr(ctx, star))
+    if (kwargs and len(expected) == len(kwargs)
+            and set(expected) == set(kwargs)):
+        # The callee is known: named arguments are legal only when they line
+        # up with the next parameters in the signature.
+        for name in expected:
+            parts.append("%s: %s" % (_cs_name(name), expr(ctx, kwargs[name])))
+    else:
+        # Unknown / mismatched signature: pass values positionally and keep
+        # each source keyword as a short comment (never ``name=value`` and
+        # never a comment-only argument).
+        for name, value in kwargs.items():
+            parts.append("/* %s */ %s" % (_comment_text(name), expr(ctx, value)))
+    _append_star_comments(ctx, stars, parts)
     return ", ".join(parts)
 
 
 def _call(ctx: Any, node: vibeir.Expr) -> str:
     if _is_print(node):
         return _print(ctx, node)
+    if _field_call_name(node) in _FIELD_NAMES:
+        hint = getattr(_context(ctx), "expected_vtype", None)
+        return _field_initializer(ctx, node, hint)
     c = _context(ctx)
     if (c is not None and node.target is not None and node.target.kind == "ident"
             and str(node.target.value) in c.types):
@@ -1259,7 +1598,12 @@ def _new(ctx: Any, node: vibeir.Expr) -> str:
     if container in ("list", "set") and args:
         return "new %s { %s }" % (type_name, ", ".join(expr(ctx, a) for a in args))
     if container == "tuple" and args:
-        return "(%s)" % ", ".join(expr(ctx, a) for a in args)
+        rendered = ", ".join(expr(ctx, a) for a in args)
+        # C# tuple syntax supports at most seven elements; longer Python
+        # tuples are emitted as arrays (see _collapse_long_valuetuples).
+        if len(args) > 7:
+            return "new object[] { %s }" % rendered
+        return "(%s)" % rendered
     return "new %s(%s)" % (type_name, ", ".join(expr(ctx, a) for a in args))
 
 
@@ -1301,10 +1645,23 @@ def _comprehension(ctx: Any, node: vibeir.Expr) -> str:
     var = _cs_name(data.get("var") or "item")
     source = expr(ctx, data.get("iter"))
     parts = [source]
-    filter_expr = data.get("filter")
-    if filter_expr is not None:
-        parts.append(".Where(%s => %s)" % (var, _strip_outer_parens(expr(ctx, filter_expr))))
-    parts.append(".Select(%s => %s)" % (var, expr(ctx, data.get("elt"))))
+    c = _context(ctx)
+    raw_var = str(data.get("var") or "")
+    saved = c.vars.get(raw_var, _MISSING) if (c and raw_var) else _MISSING
+    if c is not None and raw_var:
+        c.vars[raw_var] = None  # shadows any module constant of the same name
+    try:
+        filter_expr = data.get("filter")
+        if filter_expr is not None:
+            parts.append(".Where(%s => %s)" % (
+                var, _strip_outer_parens(expr(ctx, filter_expr))))
+        parts.append(".Select(%s => %s)" % (var, expr(ctx, data.get("elt"))))
+    finally:
+        if c is not None and raw_var:
+            if saved is _MISSING:
+                c.vars.pop(raw_var, None)
+            else:
+                c.vars[raw_var] = saved
     if not data.get("generator"):
         parts.append(".ToList()")
     return "".join(parts)
@@ -1319,24 +1676,176 @@ def _lambda(ctx: Any, node: vibeir.Expr) -> str:
         head = _cs_name(params[0])
     else:
         head = "(%s)" % ", ".join(_cs_name(p) for p in params)
-    return "%s => %s" % (head, expr(ctx, data.get("body")))
+    c = _context(ctx)
+    saved = {}
+    if c is not None:
+        for p in params:
+            saved[p] = c.vars.get(p, _MISSING)
+            c.vars[p] = None
+    try:
+        return "%s => %s" % (head, expr(ctx, data.get("body")))
+    finally:
+        if c is not None:
+            for p in params:
+                if saved[p] is _MISSING:
+                    c.vars.pop(p, None)
+                else:
+                    c.vars[p] = saved[p]
 
 
-def _builtin_kw_tail(ctx: Any, node: vibeir.Expr) -> List[str]:
+# ---------------------------------------------------------------------------
+# dataclasses.field / default_factory
+# ---------------------------------------------------------------------------
+
+_FIELD_NAMES = frozenset({"field", "default_factory"})
+_FACTORY_CONTAINERS = {
+    "list": "list", "dict": "dict", "set": "set", "tuple": "tuple",
+}
+_FACTORY_SCALARS = {
+    "int": "0", "float": "0.0", "bool": "false", "str": '""',
+}
+
+
+def _emit_with_hint(ctx: Any, node: Optional[vibeir.Expr],
+                    hint: Optional[vibeir.VType]) -> str:
+    """Emit *node* with a temporary expected type (for collection literals)."""
+    c = _context(ctx)
+    if c is None:
+        return expr(ctx, node)
+    saved = c.expected_vtype
+    c.expected_vtype = hint
+    try:
+        return expr(c, node)
+    finally:
+        c.expected_vtype = saved
+
+
+def _field_call_name(node: vibeir.Expr) -> str:
+    """Recognise ``field(...)`` / ``default_factory(...)`` in either IR shape."""
+    kind = str(getattr(node, "kind", "") or "")
+    if kind == "builtin":
+        return str(getattr(node, "value", "") or "").strip().lower()
+    if kind == "call":
+        target = getattr(node, "target", None)
+        if target is not None and str(getattr(target, "kind", "")) in ("ident", "field"):
+            return str(getattr(target, "value", "") or "").strip().lower()
+    return ""
+
+
+def _field_spec(node: Optional[vibeir.Expr]):
+    """Return ``(kind, value, kwargs)`` for a dataclass field initializer.
+
+    ``kind`` is ``"factory"`` for ``field(default_factory=X)`` (modern IR also
+    spells this directly as ``builtin("default_factory", [X])``) and
+    ``"default"`` for ``field(default=X)``.  A ``None`` result means the node is
+    an ordinary initializer and should be emitted verbatim.
+    """
+    if not isinstance(node, vibeir.Expr):
+        return None
+    name = _field_call_name(node)
+    if name not in _FIELD_NAMES:
+        return None
+    kwargs = dict((node.data or {}).get("kwargs") or {})
+    positional, legacy_kwargs, _stars = _split_args(node)
+    kwargs.update(legacy_kwargs)
+    if name == "default_factory":
+        factory = (node.args[0] if node.args else None)
+        if factory is None:
+            factory = kwargs.get("default_factory") or kwargs.get("factory")
+        return "factory", factory, kwargs
+    factory = kwargs.get("default_factory")
+    if factory is not None:
+        return "factory", factory, kwargs
+    default = kwargs.get("default")
+    if default is None and positional:
+        default = positional[0]
+    if default is None:
+        default = vibeir.literal(None)
+    return "default", default, kwargs
+
+
+def _factory_name(node: Optional[vibeir.Expr]) -> str:
+    """Name of the container/type a ``default_factory`` builds, if known."""
+    if not isinstance(node, vibeir.Expr):
+        return ""
+    kind = str(getattr(node, "kind", "") or "")
+    if kind in ("ident", "builtin", "raw"):
+        text = str(getattr(node, "value", None)
+                   if kind != "raw" else getattr(node, "raw", "")) or ""
+        return re.sub(r"\(.*$", "", text.strip()).strip().strip("'\"").lower()
+    if kind == "call":
+        return _factory_name(getattr(node, "target", None))
+    if kind == "lambda":
+        return _factory_name((node.data or {}).get("body"))
+    return ""
+
+
+def _factory_vtype(factory: Optional[vibeir.Expr]) -> Optional[vibeir.VType]:
+    """Type to use for a field that only declares ``default_factory``."""
+    name = _factory_name(factory)
+    canonical = _FACTORY_CONTAINERS.get(name)
+    if canonical is not None:
+        return _vtype(canonical)
+    if name in _FACTORY_SCALARS:
+        return vibeir.parse_type(name)
+    if name:
+        return vibeir.parse_type(name)
+    return vibeir.dynamic_type()
+
+
+def _factory_initializer(ctx: Any, factory: Optional[vibeir.Expr],
+                         hint: Optional[vibeir.VType]) -> str:
+    """Render a ``default_factory`` as a native C# initializer expression."""
+    c = _context(ctx)
+    if isinstance(factory, vibeir.Expr) and factory.kind == "lambda":
+        factory = (factory.data or {}).get("body")
+    name = _factory_name(factory)
+    if factory is not None and factory.kind in ("new", "comprehension"):
+        return _emit_with_hint(ctx, factory, hint)
+    container = _FACTORY_CONTAINERS.get(name)
+    if container is not None:
+        args = _generic_args(hint) if hint is not None else []
+        type_vtype = _vtype(container, args)
+        return "new %s()" % _cs_type(type_vtype, ctx=c)
+    if name in _FACTORY_SCALARS:
+        return _FACTORY_SCALARS[name]
+    if name and not name.startswith("builtin"):
+        return "new %s()" % _cs_name(name)
+    if factory is not None:
+        return _emit_with_hint(ctx, factory, hint)
+    return "default(%s)" % _cs_type(hint, ctx=c)
+
+
+def _field_initializer(ctx: Any, node: Optional[vibeir.Expr],
+                       hint: Optional[vibeir.VType] = None) -> str:
+    """Render a field default, rewriting ``field(...)`` into native C#."""
+    spec = _field_spec(node)
+    if spec is None:
+        return _emit_with_hint(ctx, node, hint)
+    kind, value, _kwargs = spec
+    factory_hint = hint
+    if kind == "factory" and factory_hint is None:
+        factory_hint = _factory_vtype(value)
+    if kind == "factory":
+        return _factory_initializer(ctx, value, factory_hint)
+    return _emit_with_hint(ctx, value, hint)
+
+
+def _builtin_kw_tail(ctx: Any, node: vibeir.Expr,
+                     parts: List[str]) -> List[str]:
+    """Append builtin ``kwargs`` / ``**kwargs`` as valid positional arguments."""
     data = node.data or {}
-    chunks = [
-        "%s: %s" % (_cs_name(name), expr(ctx, value))
-        for name, value in (data.get("kwargs") or {}).items()
-    ]
-    chunks.extend(
-        "/* **kwargs %s */" % expr(ctx, star)
-        for star in (data.get("star_kwargs") or [])
-    )
-    return chunks
+    for name, value in (data.get("kwargs") or {}).items():
+        parts.append("/* %s */ %s" % (_comment_text(name), expr(ctx, value)))
+    _append_star_comments(ctx, data.get("star_kwargs") or [], parts)
+    return parts
 
 
 def _builtin(ctx: Any, node: vibeir.Expr) -> str:
     name = str(node.value or "").lower()
+    if name in _FIELD_NAMES:
+        hint = getattr(_context(ctx), "expected_vtype", None)
+        return _field_initializer(ctx, node, hint)
     target = node.target
     args = node.args or []
     kwargs = (node.data or {}).get("kwargs") or {}
@@ -1417,8 +1926,9 @@ def _builtin(ctx: Any, node: vibeir.Expr) -> str:
         if name == "join":
             return "string.Join(%s, %s)" % (recv, at(0))
         if name == "format":
+            all_args = _builtin_kw_tail(ctx, node, list(vals))
             return "string.Format(%s%s)" % (
-                recv, (", " + ", ".join(vals)) if vals else "",
+                recv, (", " + ", ".join(all_args)) if all_args else "",
             )
         if name == "get":
             return "%s[%s]" % (recv, at(0))
@@ -1427,11 +1937,13 @@ def _builtin(ctx: Any, node: vibeir.Expr) -> str:
         if name in ("keys", "values"):
             return "%s.%s" % (recv, "Keys" if name == "keys" else "Values")
         if name in mapping:
-            return "%s.%s(%s)" % (recv, mapping[name], ", ".join(vals + _builtin_kw_tail(ctx, node)))
+            return "%s.%s(%s)" % (
+                recv, mapping[name], ", ".join(_builtin_kw_tail(ctx, node, list(vals))),
+            )
         return "%s.%s(%s)" % (
-            recv, _cs_name(name), ", ".join(vals + _builtin_kw_tail(ctx, node)),
+            recv, _cs_name(name), ", ".join(_builtin_kw_tail(ctx, node, list(vals))),
         )
-    return "%s(%s)" % (_cs_name(name), ", ".join(vals + _builtin_kw_tail(ctx, node)))
+    return "%s(%s)" % (_cs_name(name), ", ".join(_builtin_kw_tail(ctx, node, list(vals))))
 
 
 def _typecheck(ctx: Any, node: vibeir.Expr) -> str:
@@ -1488,24 +2000,28 @@ def _typecheck(ctx: Any, node: vibeir.Expr) -> str:
     return "/* unsupported typecheck: %s */" % (op or "?")
 
 
-def _raw(_ctx: Any, node: vibeir.Expr) -> str:
-    return node.raw or ""
+def _raw(ctx: Any, node: vibeir.Expr) -> str:
+    return _raw_expr(ctx, node)
 
 
-def _legacy(_ctx: Any, node: vibeir.Expr) -> str:
+def _legacy(ctx: Any, node: vibeir.Expr) -> str:
     """Historical spelling for higher-level kinds without a dedicated rendering."""
-    return node.raw or str(node.value or "null")
+    raw = getattr(node, "raw", "") or ""
+    if raw:
+        return _raw_expr(ctx, node)
+    return str(getattr(node, "value", None) or "null")
 
 
-def _fallback(_ctx: Any, node: vibeir.Expr) -> str:
+def _fallback(ctx: Any, node: vibeir.Expr) -> str:
     """Last resort for an unrecognised expression kind.
 
     Raw source wins; otherwise a C# comment keeps the node visible in the
-    output.  Either way an unknown IR kind is emitted, never raised on.
+    output.  Python raw snippets become a comment plus a neutral value so the
+    surrounding statement still parses.
     """
     raw = getattr(node, "raw", "") or ""
     if raw:
-        return raw
+        return _raw_expr(ctx, node)
     return "/* unsupported expression: %s */" % (getattr(node, "kind", "?") or "?")
 
 

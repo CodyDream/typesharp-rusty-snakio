@@ -1,7 +1,8 @@
 """Function and type-declaration emitters for the C++ backend."""
 from __future__ import annotations
 
-from typing import Dict, Iterator, List, Optional
+import re
+from typing import Any, Dict, Iterator, List, Optional
 
 from . import (
     EmitContext,
@@ -30,6 +31,56 @@ from .duck import (
 from .expr import _elem_type, _emit_expr, _expr_cpp_type
 from .infer import _infer_return_type
 from .stmt import _emit_block
+
+
+# ---------------------------------------------------------------------------
+# Decorators (Phase 2 IR extension)
+#
+# Decorators are source-level metadata.  They are emitted as short C++ comments
+# so the information survives without leaking Python ``@name(...)`` syntax.
+# Legacy frontends store decorators as ordinary comments; those are recognised
+# here and never emitted twice.
+# ---------------------------------------------------------------------------
+
+_DECORATOR_NOTES = {
+    "runtime_checkable": "runtime-checkable",
+    "abstractmethod": "abstract method",
+    "property": "property accessor",
+    "setter": "property setter",
+    "final": "final",
+}
+
+
+def _decorator_name(dec: Any) -> str:
+    if isinstance(dec, str):
+        raw = dec
+    elif isinstance(dec, dict):
+        raw = str(dec.get("name") or dec.get("value") or dec.get("text") or "")
+    else:
+        raw = str(
+            getattr(dec, "name", None) or getattr(dec, "value", None)
+            or getattr(dec, "text", None) or getattr(dec, "raw", None) or ""
+        )
+    raw = raw.strip().lstrip("@").strip()
+    raw = re.split(r"[\s(\[{]", raw, maxsplit=1)[0].strip()
+    return raw.rsplit(".", 1)[-1].strip()
+
+
+def _decorator_lines(comments: Any, decorators: Any, level: int) -> List[str]:
+    seen = set()
+    for cmt in comments or []:
+        text = str(getattr(cmt, "text", cmt) or "").strip()
+        if text.startswith("@"):
+            seen.add(_decorator_name(text))
+    lines: List[str] = []
+    for dec in decorators or []:
+        name = _decorator_name(dec)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        note = _DECORATOR_NOTES.get(name, "@" + name)
+        lines.append(INDENT * level + "// " + note)
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -144,11 +195,13 @@ def _local_append_elem_type(name: str, stmts: List[vibeir.Stmt],
     return ""
 
 
-def _local_types(fn: vibeir.Function, members: Optional[Dict[str, str]] = None
-                 ) -> Dict[str, str]:
+def _local_types(fn: vibeir.Function, members: Optional[Dict[str, str]] = None,
+                 ctx: Any = None) -> Dict[str, str]:
     """Collect parameter/local-variable C++ types for one function."""
     members = members or {}
-    types: Dict[str, str] = {}
+    # Seed with module-level constant types so identifiers resolved at file
+    # scope keep their C++ spelling inside functions and methods.
+    types: Dict[str, str] = dict(getattr(ctx, "types", None) or {}) if ctx else {}
     params: Dict[str, str] = {}
     for p in fn.params or []:
         if p.vtype is not None:
@@ -245,7 +298,12 @@ def _infer_member_types(td: vibeir.TypeDecl) -> Dict[str, str]:
                 continue
             name = str(st.target.value)
             inferred = ""
-            if st.expr is not None:
+            annotation = getattr(st, "vtype", None)
+            if annotation is not None:
+                mapped = _map_type(annotation, default="")
+                if mapped and mapped != "auto":
+                    inferred = mapped
+            if not inferred and st.expr is not None:
                 if st.expr.kind == "new" and str(st.expr.value or "") == "list":
                     elem = ""
                     if st.expr.args:
@@ -298,7 +356,7 @@ def _emit_function(fn: vibeir.Function, level: int = 0, ctx=None,
                 _requires_expr_inline(getattr(p.vtype, "members", None) or [], tname)
             )
 
-    local_types = _local_types(fn, member_types)
+    local_types = _local_types(fn, member_types, ctx=ctx)
     fn_ctx = with_ctx(
         ctx,
         receiver=receiver,
@@ -375,6 +433,7 @@ def _emit_function(fn: vibeir.Function, level: int = 0, ctx=None,
             body_lines.append("%sreturn 0;" % (INDENT * (level + 1)))
 
     lines = _standalone_comments(fn.comments, "before", level)
+    lines.extend(_decorator_lines(fn.comments, getattr(fn, "decorators", None), level))
     if (inferred_return and needs_auto_note
             and not is_entry and not fn.is_constructor and not fn.is_stringify):
         lines.append("%s// return type inferred as auto (expression type unknown)" % pad)
@@ -402,6 +461,7 @@ def _emit_type(td: vibeir.TypeDecl, level: int = 0, ctx=None) -> List[str]:
     inner = INDENT * (level + 1)
 
     lines = _standalone_comments(td.comments, "before", level)
+    lines.extend(_decorator_lines(td.comments, getattr(td, "decorators", None), level))
     inline = [_inline_comment(c) for c in _comment_group(td.comments, "inline")]
 
     if td.kind == "enum":

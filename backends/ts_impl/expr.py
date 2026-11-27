@@ -35,6 +35,15 @@ _TS_KEYWORDS = {
 _IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 _BRACKET_TYPE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]$")
 
+
+def _unquote(value: object) -> str:
+    """Strip Python forward-reference quotes from a type/name spelling."""
+    text = str(value if value is not None else "").strip()
+    while len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
+        text = text[1:-1].strip()
+    return text
+
+
 # Operators that differ between the IR / Python-like sources and TypeScript.
 _OP_MAP = {
     "and": "&&",
@@ -48,14 +57,58 @@ _OP_MAP = {
 # primitive rendering helpers
 # ---------------------------------------------------------------------------
 
+def _bracket_parts(text: str) -> List[str]:
+    """Split a generic argument list, respecting nested <>/[]/() groups."""
+    parts: List[str] = []
+    depth = 0
+    part = ""
+    for ch in text:
+        if ch in "<[(":
+            depth += 1
+        elif ch in ">])":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(part.strip())
+            part = ""
+        else:
+            part += ch
+    if part.strip():
+        parts.append(part.strip())
+    return parts
+
+
+def _parse_bracket_type(text: str) -> Optional[VType]:
+    """Parse ``Outer[Inner[A, B]]`` without losing the nested argument list."""
+    match = _BRACKET_TYPE_RE.match(text)
+    if not match:
+        return None
+    base = vibeir.parse_type(match.group(1).strip())
+    if base is None:
+        return None
+    args: List[VType] = []
+    for piece in _bracket_parts(match.group(2)):
+        sub = _parse_bracket_type(piece) or vibeir.parse_type(piece)
+        if sub is not None:
+            args.append(sub)
+    return VType(name=base.name, original=text, args=args)
+
+
 def _canonical(vtype: Optional[VType]) -> Optional[VType]:
-    """Repair type names spelled with ``[...]`` instead of ``<...>``."""
-    if vtype is None or vtype.args:
+    """Repair type names spelled with ``[...]`` instead of ``<...>``.
+
+    Quoted forward references (``Optional["Foo"]`` / ``list["Foo"]``) are
+    unwrapped so no Python-only quoting leaks into TypeScript annotations.
+    """
+    if vtype is None:
         return vtype
-    match = _BRACKET_TYPE_RE.match((vtype.name or "").strip())
-    if match:
-        return vibeir.parse_type("%s<%s>" % (match.group(1), match.group(2))) or vtype
-    return vtype
+    text = _unquote(vtype.name)
+    if text != (vtype.name or "").strip():
+        rebuilt = _parse_bracket_type(text) or vibeir.parse_type(text)
+        if rebuilt is not None:
+            return rebuilt
+    if vtype.args:
+        return vtype
+    return _parse_bracket_type(text) or vtype
 
 
 def _name(name: object) -> str:
@@ -316,7 +369,7 @@ def _type(vtype: Optional[VType],
         members = list(getattr(vtype, "members", None) or [])
         if not members:
             return "any"
-        name = (vtype.name or "").strip()
+        name = _unquote(vtype.name)
         proto = (protocols or {}).get(name)
         if proto is not None and _members_match(members, proto):
             return _name(name)
@@ -327,11 +380,13 @@ def _type(vtype: Optional[VType],
         return "{%s}" % " ".join(
             _member_signature(m, protocols) for m in members)
 
-    name = (vtype.name or vtype.original or "any").strip()
+    name = _unquote(vtype.name or vtype.original) or "any"
     base = name.lower()
     args = [a for a in vtype.args if a is not None]
 
     match base:
+        case "optional" | "maybe" | "nullable":
+            return "%s | null" % (_type(args[0], protocols) if args else "any")
         case "void" | "unit" | "none" | "()":
             return "void"
         case "bool" | "boolean":
@@ -364,7 +419,7 @@ def _constructor(vtype: Optional[VType], fallback: object) -> str:
     vtype = _canonical(vtype)
     if vtype is None:
         return _name(fallback)
-    name = (vtype.name or vtype.original or "").strip()
+    name = _unquote(vtype.name or vtype.original)
     base = name.lower()
     args = [a for a in vtype.args if a is not None]
     generic = "<%s>" % ", ".join(_type(a) for a in args) if args else ""
@@ -450,7 +505,7 @@ def _print_kind_of_type(vtype: Optional[VType], class_names) -> Optional[str]:
         return None
     if str(getattr(vtype, "kind", "") or "").lower() == "duck":
         return None
-    raw = str(vtype.name or vtype.original or "").strip()
+    raw = _unquote(vtype.name or vtype.original)
     if _name_is_list(raw):
         return "list"
     base = raw.lower().replace("std::", "").split("<")[0]
@@ -575,10 +630,24 @@ def build_print_types(module: Any) -> PrintTypes:
                         ctx.assigns[name] = _mget(st, "expr", None)
             elif skind == "return" and fn_name and _mget(st, "expr", None) is not None:
                 ctx.returns.setdefault(fn_name, []).append(_mget(st, "expr"))
-            for key in ("body", "orelse"):
+            for key in ("body", "orelse", "finalbody", "handlers"):
                 nested = _mget(st, key, None)
-                if nested:
+                if not nested:
+                    continue
+                if key == "handlers":
+                    for handler in (nested if isinstance(nested, (list, tuple))
+                                    else [nested]):
+                        handler_body = _mget(handler, "body", None)
+                        if handler_body:
+                            collect(handler_body, fn_name)
+                else:
                     collect(nested, fn_name)
+            data = _mget(st, "data", None)
+            if isinstance(data, dict):
+                for key in ("body", "orelse", "finalbody", "handlers"):
+                    nested = data.get(key)
+                    if nested:
+                        collect(nested, fn_name)
 
     for fn in getattr(module, "functions", None) or []:
         name = str(_mget(fn, "name", "") or "")
@@ -882,8 +951,37 @@ def _emit_minmax(em: Any, e: Expr, func: str) -> str:
     return "%s(%s)" % (func, ", ".join(em.expr(a) for a in args))
 
 
+def _factory_name(em: Any, node: Any) -> str:
+    """Factory spelling carried by a ``default_factory`` builtin node."""
+    if node is None:
+        return ""
+    if isinstance(node, dict):
+        kind = str(node.get("kind") or "")
+        data, args = node.get("data") or {}, node.get("args") or []
+        if kind in ("ident", "builtin", "new") and not args and not data:
+            return _unquote(node.get("value"))
+        return _factory_name(em, data.get("factory") or (args[0] if args else None))
+    data, args = _mget(node, "data", None) or {}, _mget(node, "args", None) or []
+    if getattr(node, "kind", "") in ("ident", "builtin", "new") and not args and not data:
+        return _unquote(_mget(node, "value", ""))
+    raw = data.get("factory") or (args[0] if args else None)
+    if isinstance(raw, Expr) and raw.kind == "lambda":
+        return em.expr(raw)
+    return _factory_name(em, raw)
+
+
+def _factory_literal(factory: str) -> str:
+    """TS empty-collection literal for a ``default_factory`` spelling."""
+    name = _unquote(factory).lower()
+    if name in ("dict", "map", "hashmap", "dictionary", "object"):
+        return "{}"
+    return "[]"
+
+
 def _emit_builtin(em: Any, e: Expr) -> str:
     name = str(e.value or "")
+    if name == "default_factory" and e.target is None:
+        return _factory_literal(_factory_name(em, e))
     if e.target is not None:
         if name == "get" and _is_dict_expr(em, e.target):
             return _emit_dict_get(em, e)
@@ -969,7 +1067,8 @@ def _emit_typecheck(em: Any, e: Expr) -> str:
     safe = _safe_target(target)
     if op == "isinstance":
         ref = data.get("type")
-        ref_name = ref if isinstance(ref, str) else str(_mget(ref, "name", "") or "")
+        ref_name = (_unquote(ref) if isinstance(ref, str)
+                    else _unquote(_mget(ref, "name", "")))
         if ref_name and _name(ref_name) in getattr(em, "class_names", ()):
             return "(%s instanceof %s)" % (safe, _name(ref_name))
         if ref_name:

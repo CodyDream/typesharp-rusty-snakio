@@ -20,9 +20,14 @@ from .expr import (
     _indent,
     _infer_vtype,
     _inline_suffix,
+    _python_raw,
+    _raw_comment_lines,
     _strip_outer_parens,
     expr,
 )
+
+
+_MISSING = object()
 
 
 def _emit_expr(ctx: Any, node: Optional[vibeir.Expr],
@@ -111,10 +116,22 @@ def _if(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
 
 def _for(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     ind = _indent(level)
+    loop_var = str(node.name or "")
     lines = ["%sforeach (var %s in %s)%s" % (
-        ind, _cs_name(node.name), expr(ctx, node.expr), suffix,
+        ind, _cs_name(loop_var), expr(ctx, node.expr), suffix,
     ), "%s{" % ind]
-    lines.extend(block(ctx, node.body, level + 1))
+    c = _context(ctx)
+    saved = c.vars.get(loop_var, _MISSING) if c is not None else _MISSING
+    if c is not None:
+        c.vars[loop_var] = None
+    try:
+        lines.extend(block(ctx, node.body, level + 1))
+    finally:
+        if c is not None:
+            if saved is _MISSING:
+                c.vars.pop(loop_var, None)
+            else:
+                c.vars[loop_var] = saved
     lines.append("%s}" % ind)
     return lines
 
@@ -136,9 +153,122 @@ def _block(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     return lines
 
 
-def _raw(_ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
+def _handler_parts(handler: Any):
+    """Read one ``except`` clause from either a mapping or an object.
+
+    The canonical shape is
+    ``{"type": Expr | None, "name": str | None, "body": [Stmt, ...]}``;
+    older/alternative IRs may use a Stmt node with ``kind == "except"``.
+    """
+    if isinstance(handler, dict):
+        typ = handler.get("type")
+        name = handler.get("name")
+        body = handler.get("body")
+    else:
+        typ = getattr(handler, "type", None)
+        if typ is None and (getattr(handler, "kind", "") or "") == "except":
+            typ = getattr(handler, "expr", None)
+        name = getattr(handler, "name", None)
+        body = getattr(handler, "body", None)
+    return typ, name, list(body or [])
+
+
+def _handler_type(ctx: Any, typ: Any) -> str:
+    """Render an ``except`` type as a C# type expression."""
+    if isinstance(typ, vibeir.VType):
+        return _cs_type(typ, fallback="Exception", ctx=_context(ctx))
+    if isinstance(typ, vibeir.Expr):
+        if typ.kind == "ident" and "." in str(typ.value or ""):
+            # Qualified names (e.g. ``System.Exception``) are type spellings,
+            # not identifiers to sanitise into a single C# name.
+            return str(typ.value).strip()
+        return expr(ctx, typ)
+    return str(typ or "").strip() or "Exception"
+
+
+def _try(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     ind = _indent(level)
-    raw_lines = (node.raw or "").splitlines()
+    body = list(getattr(node, "body", None) or [])
+    orelse = list(getattr(node, "orelse", None) or [])
+    finalbody = list(getattr(node, "finalbody", None) or [])
+    handlers = list(getattr(node, "handlers", None) or [])
+
+    if not handlers and not finalbody:
+        # C# requires a try to have at least one catch or a finally clause.
+        # Degenerate IR therefore becomes an ordinary scoped block.
+        lines = ["%s{%s" % (ind, suffix)]
+        lines.extend(block(ctx, body + orelse, level + 1))
+        lines.append("%s}" % ind)
+        return lines
+
+    # Python runs `else` only when the try body completed without raising.
+    # Appending it to the try block keeps that behaviour for the common case
+    # (an exception in the try body jumps straight to a catch, skipping else).
+    lines = ["%stry%s" % (ind, suffix), "%s{" % ind]
+    lines.extend(block(ctx, body + orelse, level + 1))
+    lines.append("%s}" % ind)
+
+    for handler in handlers:
+        typ, name, handler_body = _handler_parts(handler)
+        var = _cs_name(name) if name else "e"
+        if typ is None:
+            # Bare `except:` catches everything.
+            lines.append("%scatch (Exception %s)" % (ind, var))
+        else:
+            # Exception filters keep Python's type-based dispatch readable
+            # without depending on C# exception class hierarchies.
+            lines.append("%scatch (Exception %s) when (%s is %s)" % (
+                ind, var, var, _handler_type(ctx, typ),
+            ))
+        lines.append("%s{" % ind)
+        lines.extend(block(ctx, handler_body, level + 1))
+        lines.append("%s}" % ind)
+
+    if finalbody:
+        lines.append("%sfinally" % ind)
+        lines.append("%s{" % ind)
+        lines.extend(block(ctx, finalbody, level + 1))
+        lines.append("%s}" % ind)
+    return lines
+
+
+def _raise(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
+    ind = _indent(level)
+    value = getattr(node, "expr", None)
+    if value is None:
+        return ["%sthrow;%s" % (ind, suffix)]
+    return ["%sthrow new Exception(%s);%s" % (
+        ind, _emit_expr(ctx, value), suffix,
+    )]
+
+
+def _assert(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
+    ind = _indent(level)
+    cond = getattr(node, "cond", None)
+    message = getattr(node, "expr", None)
+    if cond is None:
+        # Some IR shapes store the condition in `expr` instead.
+        cond, message = message, None
+    cond_text = _strip_outer_parens(expr(ctx, cond)) if cond is not None else "false"
+    msg_text = '"assertion failed"' if message is None else expr(ctx, message)
+    return ["%sif (!(%s)) throw new Exception(%s);%s" % (
+        ind, cond_text, msg_text, suffix,
+    )]
+
+
+def _raw(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
+    ind = _indent(level)
+    text = node.raw or ""
+    if _python_raw(ctx, text):
+        # Preserve the original source for readability, but never let Python
+        # syntax reach the C# parser.
+        lines = _raw_comment_lines(text, level)
+        if not lines:
+            return ["%s%s" % (ind, suffix)]
+        if suffix:
+            lines[-1] += suffix
+        return lines
+    raw_lines = text.splitlines()
     if not raw_lines:
         return ["%s%s" % (ind, suffix)]
     return [
@@ -150,8 +280,9 @@ def _raw(_ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
 def _fallback(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     """Last resort for an unrecognised statement kind.
 
-    Emit raw source verbatim when the node carries it, otherwise a C# comment
-    naming the kind.  Unknown kinds are preserved rather than crashing.
+    Emit raw source through :func:`_raw` when present (so Python text is
+    commented out), otherwise a C# comment naming the kind.  Unknown kinds
+    are preserved rather than crashing.
     """
     if getattr(node, "raw", "") or "":
         return _raw(ctx, node, level, suffix)
@@ -171,6 +302,9 @@ STMT_HANDLERS: Dict[str, Callable[[Any, vibeir.Stmt, int, str], List[str]]] = {
     "if": _if,
     "for": _for,
     "while": _while,
+    "try": _try,
+    "raise": _raise,
+    "assert": _assert,
     "block": _block,
     "raw": _raw,
 }

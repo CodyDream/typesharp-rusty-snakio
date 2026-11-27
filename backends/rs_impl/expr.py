@@ -149,8 +149,9 @@ def _match_protocol(ctx: Any, vtype: Optional[vibeir.VType]) -> Optional[vibeir.
         return None
     decls = _protocol_decls(ctx)
     hints = {
-        _rust_name(spelling) for spelling in (vtype.original or "", vtype.name or "")
-        if spelling and spelling.lower() != "any"
+        _rust_name(_strip_quotes(spelling))
+        for spelling in (vtype.original or "", vtype.name or "")
+        if spelling and _strip_quotes(spelling).lower() != "any"
     }
     for td in decls:
         if _rust_name(td.name) in hints:
@@ -373,10 +374,10 @@ def _duck_trait_impl_lines(ctx: Any, name: str) -> List[str]:
 
 def _protocol_label(value: Any) -> str:
     if isinstance(value, str):
-        return value.strip().rsplit(".", 1)[-1]
+        return _strip_quotes(value).rsplit(".", 1)[-1]
     vtype = _as_vtype(value)
     if vtype is not None:
-        return (vtype.original or vtype.name or "").strip().rsplit(".", 1)[-1]
+        return _strip_quotes(vtype.original or vtype.name or "").rsplit(".", 1)[-1]
     return ""
 
 
@@ -390,10 +391,11 @@ def _static_matches_protocol(ctx: Any, target: Optional[vibeir.Expr], label: str
     if not _is_duck(vtype) or not label:
         return False
     hints = {
-        _rust_name(spelling) for spelling in (vtype.original or "", vtype.name or "")
-        if spelling and spelling.lower() != "any"
+        _rust_name(_strip_quotes(spelling))
+        for spelling in (vtype.original or "", vtype.name or "")
+        if spelling and _strip_quotes(spelling).lower() != "any"
     }
-    wanted = _rust_name(label)
+    wanted = _rust_name(_strip_quotes(label))
     if wanted in hints:
         return True
     declared = _match_protocol(ctx, vtype)
@@ -418,10 +420,12 @@ def _duck_attribute(ctx: Any, target: Optional[vibeir.Expr], name: str) -> bool:
 
 
 def _field_init(ctx: Any, field: vibeir.Param) -> str:
-    """Initializer for a struct field: ``Param.default`` when present."""
+    """Initializer for a struct field: ``Param.default``/``expr`` when present."""
     default = getattr(field, "default", None)
+    if default is None:
+        default = getattr(field, "expr", None)
     if default is not None:
-        rendered = expr(ctx, default)
+        rendered = _field_default(ctx, field)
         if (_canon(field.vtype) == "str" and getattr(default, "kind", "") == "literal"
                 and isinstance(getattr(default, "value", None), str)):
             rendered += ".to_string()"
@@ -556,6 +560,19 @@ def _split_generics(text: str) -> List[str]:
     return [p for p in out if p]
 
 
+def _strip_quotes(text: Any) -> str:
+    """Remove Python's quoted forward-reference spelling from a type name.
+
+    ``List['VType']`` is a perfectly normal annotation in Python source, but
+    the quotes are a *source* detail: a target-language generic must always be
+    spelled ``Vec<VType>`` / ``std::vector<VType>``.
+    """
+    value = str(text or "").strip()
+    while len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value
+
+
 def _generic_args(vtype: Optional[vibeir.VType]) -> List[vibeir.VType]:
     if vtype is None:
         return []
@@ -565,20 +582,26 @@ def _generic_args(vtype: Optional[vibeir.VType]) -> List[vibeir.VType]:
     match = _GENERIC_RE.match(raw)
     if not match:
         return []
-    parsed = [vibeir.parse_type(p) for p in _split_generics(match.group(2))]
+    parsed = [vibeir.parse_type(_strip_quotes(p)) for p in _split_generics(match.group(2))]
     return [p for p in parsed if p is not None]  # type: ignore[misc]
 
 
 def _canon(vtype: Optional[vibeir.VType]) -> str:
     if vtype is None:
         return "any"
-    raw = (vtype.name or vtype.original or "any").strip()
-    base = raw.lower().replace("std::", "").replace("system.", "")
+    raw = _strip_quotes(vtype.name or vtype.original or "any")
+    base = (raw.lower().replace("std::", "").replace("system.", "")
+            .replace("typing.", ""))
     canonical = vibeir._TYPE_MAP.get(base, raw)
     match = _GENERIC_RE.match(canonical)
     if match:
-        head = match.group(1)
-        return vibeir._TYPE_MAP.get(head.lower(), head)
+        head = _strip_quotes(match.group(1))
+        lowered = head.lower().replace("typing.", "")
+        if lowered == "optional":
+            return "option"
+        return vibeir._TYPE_MAP.get(lowered, head)
+    if canonical.lower() == "optional":
+        return "option"
     return canonical
 
 
@@ -589,12 +612,17 @@ def _rust_type(vtype: Optional[vibeir.VType]) -> str:
         return "Box<dyn std::any::Any> /* dynamic value */"
     if _is_duck(vtype):
         # Outside a generic parameter a structural value is a trait object.
-        hint = (vtype.original or vtype.name or "").strip()
+        hint = _strip_quotes(vtype.original or vtype.name or "")
         if hint and hint.lower() != "any":
             return "Box<dyn %s>" % _rust_name(hint)
         return "Box<dyn std::any::Any> /* structural value */"
     name = _canon(vtype)
     args = _generic_args(vtype)
+    if name == "option":
+        inner = args[0] if args else None
+        if inner is not None and _canon(inner) == "void":
+            inner = None
+        return "Option<%s>" % _rust_type(inner)
     if name == "list":
         return "Vec<%s>" % _rust_type(args[0] if args else None)
     if name == "dict":
@@ -637,6 +665,86 @@ def _default_init(vtype: Optional[vibeir.VType]) -> str:
     if name == "set":
         return "HashSet::new()"
     return "Default::default()"
+
+
+def _factory_label(ctx: Any, node: vibeir.Expr) -> str:
+    """Name of the container requested by ``field(default_factory=...)``.
+
+    The improved frontend carries this as ``builtin("default_factory",
+    args=[builtin("list")])``; older ones may leave a plain ``field(...)`` call
+    or put the factory in ``data["kwargs"]``.  All spellings are accepted.
+    """
+    data = node.data or {}
+    kwargs = data.get("kwargs") if isinstance(data, dict) else None
+    candidates: List[Any] = []
+    if isinstance(kwargs, dict):
+        for key in ("default_factory", "factory"):
+            if kwargs.get(key) is not None:
+                candidates.append(kwargs[key])
+    candidates.extend(node.args or [])
+    for raw in candidates:
+        label = ""
+        if isinstance(raw, str):
+            label = raw
+        elif getattr(raw, "kind", "") == "literal" and isinstance(raw.value, str):
+            label = str(raw.value)
+        elif getattr(raw, "kind", "") in ("ident", "builtin"):
+            label = str(raw.value or "")
+        elif getattr(raw, "kind", "") == "call" and raw.target is not None:
+            label = str(raw.target.value or "")
+        label = _strip_quotes(label).strip().lower().rsplit(".", 1)[-1]
+        if label:
+            return label
+    return ""
+
+
+def _default_factory_expr(ctx: Any, node: vibeir.Expr) -> str:
+    """Render a factory-built field default as a native Rust value.
+
+    A Python ``field(default_factory=list)`` is a constructor call, not a value
+    literal.  Emitting ``field(...)`` would leave an unresolved identifier in
+    every generated struct; the native empty-container constructor is used
+    instead, with the annotated field type as the element-type hint.
+    """
+    label = _factory_label(ctx, node)
+    c = _context(ctx)
+    hint = getattr(c, "expected_vtype", None) if c else None
+    if label in ("list", "vec", "vector", "tuple", "array"):
+        if hint is not None and _canon(hint) == "list":
+            return _default_init(hint)
+        return "Vec::new()"
+    if label in ("dict", "map", "hashmap"):
+        if hint is not None and _canon(hint) == "dict":
+            return _default_init(hint)
+        return "HashMap::new()"
+    if label in ("set", "frozenset", "hashset"):
+        if hint is not None and _canon(hint) == "set":
+            return _default_init(hint)
+        return "HashSet::new()"
+    if label in ("str", "string"):
+        return "String::new()"
+    if label in ("int", "float", "bool", "bytes", "bytearray"):
+        return _default_init(_vtype(label))
+    if hint is not None:
+        return _default_init(hint)
+    return "Vec::new()"
+
+
+def _field_default(ctx: Any, field: vibeir.Param) -> str:
+    """Render a field default with the field's type available as a hint."""
+    default = getattr(field, "default", None)
+    if default is None:
+        default = getattr(field, "expr", None)
+    c = _context(ctx)
+    saved = getattr(c, "expected_vtype", None) if c else None
+    try:
+        if c is not None:
+            c.expected_vtype = field.vtype
+        rendered = expr(ctx, default)
+    finally:
+        if c is not None:
+            c.expected_vtype = saved
+    return rendered
 
 
 def _vtype(name: str, args: Optional[List[vibeir.VType]] = None) -> vibeir.VType:
@@ -688,6 +796,16 @@ def _infer_vtype(ctx: Any, node: Optional[vibeir.Expr]) -> Optional[vibeir.VType
             return vibeir.parse_type(name)
     if node.kind == "builtin":
         name = str(node.value or "").lower()
+        if name in ("default_factory", "field"):
+            factory = _factory_label(ctx, node)
+            if factory in ("list", "vec", "set", "tuple"):
+                return _vtype("list")
+            if factory in ("dict", "map"):
+                return _vtype("dict")
+            if factory in ("str", "string"):
+                return _vtype("str")
+            expected = getattr(c, "expected_vtype", None) if c else None
+            return expected
         if name == "len":
             return _vtype("int")
         if name in ("str", "repr", "ascii"):
@@ -1021,7 +1139,13 @@ def _synthesized_fields(td: vibeir.TypeDecl) -> List[vibeir.Param]:
             name = _field_target_name(stmt.target)
             if not name or name in known:
                 continue
-            fields.append(vibeir.Param(name=name, vtype=infer(stmt.expr, pmap)))
+            # An annotated ``self.x: Optional['T'] = None`` carries its type on
+            # the statement even when the initialiser itself is just ``None``.
+            annotation = getattr(stmt, "vtype", None)
+            fields.append(vibeir.Param(
+                name=name,
+                vtype=annotation if annotation is not None else infer(stmt.expr, pmap),
+            ))
             known.add(name)
 
     for method in td.methods or []:
@@ -1406,6 +1530,21 @@ def _render_args(ctx: Any, node: vibeir.Expr,
 def _call(ctx: Any, node: vibeir.Expr) -> str:
     if _is_print(node):
         return _print(ctx, node)
+    # Defensive: older frontends leave ``dataclasses.field(...)`` as a plain
+    # call.  It is a field *declaration* helper, never a Rust function call.
+    target_name = ""
+    if node.target is not None and node.target.kind in ("ident", "field"):
+        target_name = str(node.target.value or "").rsplit(".", 1)[-1]
+    if target_name == "field":
+        factory = vibeir.Expr(
+            "builtin", value="default_factory",
+            args=list(node.args or []), data=dict(node.data or {}),
+        )
+        if _factory_label(ctx, factory) in (
+                "list", "vec", "vector", "dict", "map", "hashmap", "set",
+                "frozenset", "hashset", "tuple", "array", "str", "string",
+                "int", "float", "bool"):
+            return _default_factory_expr(ctx, factory)
     c = _context(ctx)
     if (c is not None and node.target is not None and node.target.kind == "ident"
             and str(node.target.value) in c.types):
@@ -1538,6 +1677,8 @@ def _builtin(ctx: Any, node: vibeir.Expr) -> str:
     kwargs = (node.data or {}).get("kwargs") or {}
     recv = expr(ctx, target) if target is not None else None
     vals = [expr(ctx, a) for a in args]
+    if name in ("default_factory", "field"):
+        return _default_factory_expr(ctx, node)
     if name == "print":
         merged = vibeir.Expr("call", target=vibeir.ident("print"),
                              args=list(args), data=dict(node.data or {}))

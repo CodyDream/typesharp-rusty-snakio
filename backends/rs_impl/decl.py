@@ -43,6 +43,56 @@ def _function_receiver(fn: vibeir.Function, in_type: bool) -> str:
     return receiver
 
 
+# ---------------------------------------------------------------------------
+# Decorators (Phase 2 IR extension)
+#
+# A decorator is source-level metadata, not a Rust attribute.  It is rendered
+# as a short comment so the information survives without leaking Python
+# ``@name(...)`` syntax into generated code.  Legacy frontends already store
+# decorators as comments; those are recognised and never emitted twice.
+# ---------------------------------------------------------------------------
+
+_DECORATOR_NOTES = {
+    "runtime_checkable": "runtime-checkable",
+    "abstractmethod": "abstract method",
+    "property": "property accessor",
+    "setter": "property setter",
+    "final": "final",
+}
+
+
+def _decorator_name(dec: Any) -> str:
+    if isinstance(dec, str):
+        raw = dec
+    elif isinstance(dec, dict):
+        raw = str(dec.get("name") or dec.get("value") or dec.get("text") or "")
+    else:
+        raw = str(
+            getattr(dec, "name", None) or getattr(dec, "value", None)
+            or getattr(dec, "text", None) or getattr(dec, "raw", None) or ""
+        )
+    raw = raw.strip().lstrip("@").strip()
+    raw = re.split(r"[\s(\[{]", raw, maxsplit=1)[0].strip()
+    return raw.rsplit(".", 1)[-1].strip()
+
+
+def _decorator_lines(comments: Any, decorators: Any, level: int) -> List[str]:
+    seen = set()
+    for cmt in comments or []:
+        text = str(getattr(cmt, "text", cmt) or "").strip()
+        if text.startswith("@"):
+            seen.add(_decorator_name(text))
+    lines: List[str] = []
+    for dec in decorators or []:
+        name = _decorator_name(dec)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        note = _DECORATOR_NOTES.get(name, "@" + name)
+        lines.append("%s// %s" % (_indent(level), note))
+    return lines
+
+
 def function(
     ctx: Any,
     fn: vibeir.Function,
@@ -55,6 +105,7 @@ def function(
 ) -> List[str]:
     comments = fn.comments or []
     lines = _before(comments, level)
+    lines.extend(_decorator_lines(comments, getattr(fn, "decorators", None), level))
     ind = _indent(level)
     visibility = (fn.visibility or "").lower()
     # Trait method declarations carry no visibility qualifier in Rust.
@@ -164,7 +215,17 @@ def _constructor_init(ctx: Any, td: Optional[vibeir.TypeDecl],
         if stmt.expr.kind == "ident" and str(stmt.expr.value) == name:
             assigned[name] = _rust_name(name)
         else:
-            assigned[name] = "%s: %s" % (_rust_name(name), expr(ctx, stmt.expr))
+            c = _context(ctx)
+            saved = getattr(c, "expected_vtype", None) if c else None
+            field = next((f for f in fields if str(f.name) == name), None)
+            try:
+                if c is not None and field is not None:
+                    c.expected_vtype = field.vtype
+                rendered = expr(ctx, stmt.expr)
+            finally:
+                if c is not None:
+                    c.expected_vtype = saved
+            assigned[name] = "%s: %s" % (_rust_name(name), rendered)
     pieces = []
     for field in fields:
         name = str(field.name)
@@ -316,6 +377,7 @@ def _protocol_attributes(td: vibeir.TypeDecl) -> List[tuple]:
 def _interface_decl(ctx: Any, td: vibeir.TypeDecl, level: int,
                     protocol: bool = False) -> List[str]:
     comments = td.comments or []
+    source_comments = comments
     if protocol:
         # The Python spelling is a source detail; Rust spells it "trait".
         def rust_comment(text: str) -> str:
@@ -328,6 +390,7 @@ def _interface_decl(ctx: Any, td: vibeir.TypeDecl, level: int,
         ]
     ind = _indent(level)
     lines = _before(comments, level)
+    lines.extend(_decorator_lines(source_comments, getattr(td, "decorators", None), level))
     lines.append("%spub trait %s {%s" % (
         ind, _rust_name(td.name), _inline_suffix(comments),
     ))
@@ -358,6 +421,7 @@ def _enum_decl(ctx: Any, td: vibeir.TypeDecl, level: int) -> List[str]:
     comments = td.comments or []
     ind = _indent(level)
     lines = _before(comments, level)
+    lines.extend(_decorator_lines(comments, getattr(td, "decorators", None), level))
     lines.append("%spub enum %s {%s" % (
         ind, _rust_name(td.name), _inline_suffix(comments),
     ))
@@ -477,6 +541,7 @@ def _struct_decl(ctx: Any, td: vibeir.TypeDecl, level: int) -> List[str]:
     ind = _indent(level)
     name = _rust_name(td.name)
     lines = _before(comments, level)
+    lines.extend(_decorator_lines(comments, getattr(td, "decorators", None), level))
     lines.append("%s#[derive(Clone, Debug)]" % ind)
     lines.append("%spub struct %s {%s" % (ind, name, _inline_suffix(comments)))
     fields = _synthesized_fields(td)

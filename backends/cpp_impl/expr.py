@@ -10,7 +10,7 @@ argument always has a default so older single-argument call sites keep working.
 """
 from __future__ import annotations
 
-from typing import Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from . import (
     EmitContext,
@@ -21,6 +21,7 @@ from . import (
     _op,
     _quote,
     _split_top_level,
+    _strip_quotes,
     with_ctx,
 )
 from .duck import (
@@ -198,6 +199,62 @@ def _literal_cpp_type(value) -> str:
             return ""
 
 
+def _factory_label(expr: vibeir.Expr, ctx: Optional[EmitContext] = None) -> str:
+    """Container named by ``field(default_factory=...)`` in any IR spelling."""
+    data = expr.data or {}
+    kwargs = data.get("kwargs") if isinstance(data, dict) else None
+    candidates: List[Any] = []
+    if isinstance(kwargs, dict):
+        for key in ("default_factory", "factory"):
+            if kwargs.get(key) is not None:
+                candidates.append(kwargs[key])
+    candidates.extend(expr.args or [])
+    for raw in candidates:
+        label = ""
+        if isinstance(raw, str):
+            label = raw
+        elif isinstance(raw, vibeir.Expr):
+            if raw.kind in ("ident", "builtin") or (
+                    raw.kind == "literal" and isinstance(raw.value, str)):
+                label = str(raw.value or "")
+            elif raw.kind == "call" and raw.target is not None:
+                label = str(raw.target.value or "")
+        label = _strip_quotes(label).strip().lower().rsplit(".", 1)[-1]
+        if label:
+            return label
+    return ""
+
+
+def _default_factory_expr(expr: vibeir.Expr,
+                          ctx: Optional[EmitContext] = None) -> str:
+    """Render a factory-built field default as a native C++ value."""
+    label = _factory_label(expr, ctx)
+    expected = ctx.expected_type if isinstance(ctx, EmitContext) else ""
+    if label in ("list", "vec", "vector", "tuple", "array"):
+        if expected.startswith("std::vector<"):
+            return "%s{}" % expected
+        return "std::vector<std::string>{}"
+    if label in ("set", "frozenset", "hashset"):
+        if expected.startswith("std::set<"):
+            return "%s{}" % expected
+        return "std::set<std::string>{}"
+    if label in ("dict", "map", "hashmap"):
+        if expected.startswith("std::map<"):
+            return "%s{}" % expected
+        return "std::map<std::string, std::string>{}"
+    if label in ("str", "string"):
+        return "std::string{}"
+    if label == "int":
+        return "0"
+    if label == "float":
+        return "0.0"
+    if label == "bool":
+        return "false"
+    if expected and expected != "auto":
+        return "%s{}" % expected
+    return "std::vector<std::string>{}"
+
+
 def _expr_cpp_type(expr: Optional[vibeir.Expr],
                    ctx: Optional[EmitContext] = None) -> str:
     """Best-effort C++ type of an expression, used to choose stringification."""
@@ -247,6 +304,24 @@ def _expr_cpp_type(expr: Optional[vibeir.Expr],
         return "std::string"
     if kind == "builtin":
         name = str(expr.value or "")
+        if name in ("default_factory", "field"):
+            factory = _factory_label(expr, ctx)
+            expected = ctx.expected_type if ctx else ""
+            if factory in ("list", "vec", "vector", "tuple", "array"):
+                if expected.startswith("std::vector<"):
+                    return expected
+                return "std::vector<std::string>"
+            if factory in ("set", "frozenset", "hashset"):
+                if expected.startswith("std::set<"):
+                    return expected
+                return "std::set<std::string>"
+            if factory in ("dict", "map", "hashmap"):
+                if expected.startswith("std::map<"):
+                    return expected
+                return "std::map<std::string, std::string>"
+            if factory in ("str", "string"):
+                return "std::string"
+            return expected if expected and expected != "auto" else ""
         if name in ("str", "repr", "ascii", "format"):
             return "std::string"
         if name in ("len", "int", "bool"):
@@ -384,6 +459,9 @@ def _emit_literal(expr: vibeir.Expr, ctx=None) -> str:
         case bool():
             return "true" if value else "false"
         case None:
+            expected = ctx.expected_type if isinstance(ctx, EmitContext) else ""
+            if expected.startswith("std::optional<"):
+                return "std::nullopt"
             return "nullptr"
         case str():
             return _quote(value)
@@ -476,6 +554,19 @@ def _call_arg_text(expr: vibeir.Expr, ctx=None) -> str:
 def _emit_call(expr: vibeir.Expr, ctx=None) -> str:
     if _is_print(expr):
         return _print_expr(expr, ctx)
+    # Defensive: older frontends keep ``dataclasses.field(...)`` as a call.
+    # It declares a field default and has no C++ counterpart of that name.
+    if (expr.target is not None and expr.target.kind in ("ident", "field")
+            and str(expr.target.value or "").rsplit(".", 1)[-1] == "field"):
+        factory = vibeir.Expr(
+            "builtin", value="default_factory",
+            args=list(expr.args or []), data=dict(expr.data or {}),
+        )
+        if _factory_label(factory, ctx) in (
+                "list", "vec", "vector", "dict", "map", "hashmap", "set",
+                "frozenset", "hashset", "tuple", "array", "str", "string",
+                "int", "float", "bool"):
+            return _default_factory_expr(factory, ctx)
     target = _emit_expr(expr.target, ctx)
     return "%s(%s)" % (target, _call_arg_text(expr, ctx))
 
@@ -711,6 +802,8 @@ def _emit_builtin(expr: vibeir.Expr, ctx=None) -> str:
     args = expr.args or []
     target = expr.target
 
+    if name in ("default_factory", "field"):
+        return _default_factory_expr(expr, ctx)
     if name == "len":
         source = args[0] if args else target
         return "(%s).size()" % _emit_expr(source, ctx)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import List
+from typing import Any, List, Optional
 
 import vibeir
 
@@ -18,10 +18,14 @@ from .expr import (
     _duck_trait_impl_lines,
     _duck_trait_lines,
     _has_type,
+    _infer_expr_vtype,
     _infer_return_vtype,
+    _infer_vtype,
     _inline_suffix,
     _promote_dynamic_params,
     _rust_name,
+    _rust_type,
+    _strip_quotes,
 )
 
 
@@ -41,11 +45,31 @@ _PYTHON_STDLIB_MODULES = frozenset({
     "statistics", "string", "subprocess", "sys", "tempfile", "threading",
     "time", "timeit", "traceback", "types", "typing", "typing_extensions",
     "unittest", "urllib", "uuid", "warnings", "weakref", "xml", "zipfile",
+    "__future__",
 })
+
+
+def _is_future_import(path: Any) -> bool:
+    """True for ``from __future__ import ...`` in any IR spelling.
+
+    The frontend may flatten ``from X import Y`` to ``X.Y``, drop the spaces
+    entirely, or keep the Python statement verbatim in a raw node.  All of
+    those spellings are Python-only and must never reach generated Rust.
+    """
+    value = " ".join(str(getattr(path, "path", path) or path or "").split())
+    if not value:
+        return False
+    if re.match(r"^from\s+__future__\s+import\b|^import\s+__future__\b|^__future__",
+                value, re.IGNORECASE):
+        return True
+    compact = re.sub(r"\s+", "", value).strip(";")
+    return compact.startswith("from__future__import") or compact == "__future__"
 
 
 def _is_python_stdlib_import(path: str) -> bool:
     """True only for imports rooted in a known Python stdlib module."""
+    if _is_future_import(path):
+        return True
     text = str(getattr(path, "path", path) or "").strip()
     if not text:
         return False
@@ -59,6 +83,96 @@ def _is_python_stdlib_import(path: str) -> bool:
         return False
     root = re.split(r"[./:]", text, maxsplit=1)[0].strip().lower()
     return root in _PYTHON_STDLIB_MODULES
+
+
+# ---------------------------------------------------------------------------
+# Module-level constants (Phase 2 IR extension)
+#
+# A module-level Python assignment becomes a Param on ``Module.constants``.
+# Compile-time values are emitted as Rust ``const`` items so every function and
+# method can refer to them by name.  Values that need a runtime constructor
+# (class instances, comprehensions, ...) are instead restored as the first
+# bindings of the entry function: a Rust ``const`` cannot call a constructor.
+# ---------------------------------------------------------------------------
+
+def _const_value(param) -> Optional[vibeir.Expr]:
+    value = getattr(param, "expr", None)
+    if value is None:
+        value = getattr(param, "default", None)
+    return value if isinstance(value, vibeir.Expr) else None
+
+
+def _const_expr(node: Optional[vibeir.Expr], known: dict) -> Optional[str]:
+    """Return the Rust type of a compile-time constant expression, if any."""
+    if not isinstance(node, vibeir.Expr):
+        return None
+    kind = node.kind
+    if kind == "literal":
+        value = node.value
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, int):
+            return "i32"
+        if isinstance(value, float):
+            return "f64"
+        if isinstance(value, str):
+            return "&str"
+        return None
+    if kind == "ident":
+        return known.get(str(node.value))
+    if kind in ("binary", "unary"):
+        # ``format!`` (used for string concatenation) is not a const fn.
+        if kind == "binary" and str(node.op) == "+":
+            return None
+        vtype = _infer_expr_vtype(None, node)
+        if vtype is None:
+            return None
+        canon = _infer_expr_vtype(None, node)
+        if canon is not None and str(getattr(node.op or "", "")) in (
+                "==", "!=", "===", "!==", "<", "<=", ">", ">=", "and", "or",
+                "in", "not in", "is", "is not"):
+            return "bool"
+        inferred = _infer_vtype(None, node) or vtype
+        return _rust_type(inferred)
+    if kind == "conditional":
+        data = node.data or {}
+        then_type = _const_expr(data.get("then"), known)
+        other_type = _const_expr(data.get("else"), known)
+        if then_type is None or then_type != other_type:
+            return None
+        if _const_expr(node.cond, known) is None:
+            return None
+        return then_type
+    if kind == "new":
+        container = str(node.value or "").lower()
+        if container in ("list", "tuple"):
+            parts = [_const_expr(a, known) for a in (node.args or [])]
+            if any(part is None for part in parts):
+                return None
+            if container == "tuple":
+                return "(%s%s)" % (", ".join(parts), "," if len(parts) == 1 else "")
+            return "[%s; %d]" % (parts[0] if parts else "i32", len(parts))
+        return None
+    return None
+
+
+def _const_source(ctx: Any, node: vibeir.Expr) -> str:
+    if node.kind == "new" and str(node.value or "").lower() in ("list", "tuple"):
+        parts = [_const_source(ctx, a) for a in (node.args or [])]
+        if str(node.value).lower() == "tuple":
+            return "(%s%s)" % (", ".join(parts), "," if len(parts) == 1 else "")
+        return "[%s]" % ", ".join(parts)
+    return _expr_source(ctx, node)
+
+
+def _expr_source(ctx: Any, node: vibeir.Expr) -> str:
+    return ctx.expr(node) if hasattr(ctx, "expr") else ""
+
+
+def _is_entry_function(fn) -> bool:
+    return bool(getattr(fn, "is_entry", False)) or (
+        bool(getattr(fn, "is_top_level", False)) and str(getattr(fn, "name", "")) == "main"
+    )
 
 
 class _Context(Context):
@@ -164,6 +278,38 @@ def emit(module: vibeir.Module) -> str:
     if body and (module.types or module.functions):
         body.append("")
 
+    # Module-level constants: compile-time values become genuine Rust ``const``
+    # items (visible from every method); runtime-only values are put back at the
+    # start of the entry function where they were originally evaluated.
+    constants = list(getattr(module, "constants", None) or [])
+    const_lines: List[str] = []
+    deferred: List[Any] = []
+    known_const_types: dict = {}
+    emitted_const_names: set = set()
+    for param in constants:
+        name = str(getattr(param, "name", "") or "")
+        emitted_name = _rust_name(name)
+        value = _const_value(param)
+        if value is None:
+            continue
+        declared = getattr(param, "vtype", None)
+        hint = declared or _infer_vtype(ctx, value) or _infer_expr_vtype(ctx, value)
+        if hint is not None:
+            ctx.vars[name] = hint
+        type_text = _const_expr(value, known_const_types)
+        if type_text is None:
+            deferred.append(param)
+            continue
+        item = "const %s: %s = %s;" % (
+            emitted_name, type_text, _const_source(ctx, value),
+        )
+        const_lines.append(item)
+        known_const_types[emitted_name] = type_text
+        emitted_const_names.add(name)
+    if const_lines:
+        body.extend(const_lines)
+        body.append("")
+
     emitted_traits = set()
 
     def emit_traits(fns, prefix: str = "") -> None:
@@ -185,7 +331,46 @@ def emit(module: vibeir.Module) -> str:
         body.append("")
     for fn in module.functions or []:
         emit_traits([fn])
-        body.extend(ctx.function(fn, 0))
+        # Python frontends mirror module constants as top-level ``var``
+        # statements for older backends.  The real const item supersedes them.
+        saved_body = fn.body
+        if emitted_const_names and any(
+                getattr(stmt, "kind", "") == "var"
+                and str(getattr(stmt, "name", "")) in emitted_const_names
+                for stmt in (fn.body or [])):
+            fn.body = [
+                stmt for stmt in (fn.body or [])
+                if not (getattr(stmt, "kind", "") == "var"
+                        and str(getattr(stmt, "name", "")) in emitted_const_names)
+            ]
+        try:
+            fn_lines = ctx.function(fn, 0)
+        finally:
+            fn.body = saved_body
+        if deferred and _is_entry_function(fn):
+            existing = {
+                str(getattr(stmt, "name", ""))
+                for stmt in (fn.body or [])
+                if getattr(stmt, "kind", "") == "var"
+            }
+            inserts: List[str] = []
+            for param in deferred:
+                name = str(getattr(param, "name", "") or "")
+                value = _const_value(param)
+                if not name or name in existing or value is None:
+                    continue
+                inserts.append("    let mut %s = %s;" % (
+                    _rust_name(name), _expr_source(ctx, value),
+                ))
+            if inserts:
+                position = next(
+                    (i for i, line in enumerate(fn_lines)
+                     if re.match(r"^\s*(pub\s+)?fn main\s*\(", line)),
+                    None,
+                )
+                if position is not None:
+                    fn_lines[position + 1:position + 1] = inserts
+        body.extend(fn_lines)
         body.append("")
     body.extend(_after(comments, 0))
 

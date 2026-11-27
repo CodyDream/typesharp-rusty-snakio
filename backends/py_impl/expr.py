@@ -34,18 +34,82 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BRACKET_TYPE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]$")
 
 
+def _unquote(value: object) -> str:
+    """Strip source-level quoting from a forward-reference type/name.
+
+    A frontend may record ``Optional["VType"]`` or ``list["Member"]`` as a
+    quoted spelling.  Quotes are a Python-specific annotation device; they
+    have no meaning in VibeIR type names and would leak into other targets.
+    """
+    text = str(value if value is not None else "").strip()
+    while len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
+        text = text[1:-1].strip()
+    return text
+
+
 # ---------------------------------------------------------------------------
 # primitive rendering helpers
 # ---------------------------------------------------------------------------
 
+def _bracket_parts(text: str) -> List[str]:
+    """Split a generic argument list, respecting nested <>/[]/() groups."""
+    parts: List[str] = []
+    depth = 0
+    part = ""
+    for ch in text:
+        if ch in "<[(":
+            depth += 1
+        elif ch in ">])":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(part.strip())
+            part = ""
+        else:
+            part += ch
+    if part.strip():
+        parts.append(part.strip())
+    return parts
+
+
+def _parse_bracket_type(text: str) -> Optional[VType]:
+    """Parse ``Outer[Inner[A, B]]`` without losing the nested argument list.
+
+    ``vibeir.parse_type`` only tracks ``<...>`` nesting, so re-wrapping a
+    bracket spelling with ``<...>`` mangles inner commas.  This helper splits
+    on balanced brackets instead and keeps the wording source-faithful.
+    """
+    match = _BRACKET_TYPE_RE.match(text)
+    if not match:
+        return None
+    head, inner = match.group(1).strip(), match.group(2)
+    base = vibeir.parse_type(head)
+    if base is None:
+        return None
+    args: List[VType] = []
+    for piece in _bracket_parts(inner):
+        sub = _parse_bracket_type(piece) or vibeir.parse_type(piece)
+        if sub is not None:
+            args.append(sub)
+    return VType(name=base.name, original=text, args=args)
+
+
 def _canonical(vtype: Optional[VType]) -> Optional[VType]:
-    """Repair type names spelled with ``[...]`` instead of ``<...>``."""
-    if vtype is None or vtype.args:
+    """Repair type names spelled with ``[...]`` instead of ``<...>``.
+
+    Quoted forward references (``"Foo"`` / ``'Foo'``) are also unwrapped here
+    so every downstream consumer sees a plain name.
+    """
+    if vtype is None:
         return vtype
-    match = _BRACKET_TYPE_RE.match((vtype.name or "").strip())
-    if match:
-        return vibeir.parse_type("%s<%s>" % (match.group(1), match.group(2))) or vtype
-    return vtype
+    text = _unquote(vtype.name)
+    if text != (vtype.name or "").strip():
+        # A whole quoted spelling such as ``"list[int]"`` can be reparsed.
+        rebuilt = _parse_bracket_type(text) or vibeir.parse_type(text)
+        if rebuilt is not None:
+            return rebuilt
+    if vtype.args:
+        return vtype
+    return _parse_bracket_type(text) or vtype
 
 
 def _name(name: object) -> str:
@@ -183,7 +247,7 @@ def _resolve_protocol(vtype: VType, protocols: Optional[tuple]) -> Optional[str]
     if not protocols:
         return None
     by_name, by_members = protocols
-    name = _name(vtype.name)
+    name = _name(_unquote(vtype.name))
     if name and name.lower() != "any" and name in by_name:
         return name
     members = frozenset(_name(_member_name(m)) for m in vtype.members or [])
@@ -207,11 +271,15 @@ def _type(vtype: Optional[VType], protocols: Optional[tuple] = None) -> str:
         return "Any"
     if kind == "duck":
         return _resolve_protocol(vtype, protocols) or "Any"
-    name = (vtype.name or vtype.original or "any").strip()
+    name = _unquote(vtype.name or vtype.original) or "any"
     base = name.lower()
     args = [a for a in vtype.args if a is not None]
 
     match base:
+        case "optional" | "maybe" | "nullable":
+            # Quoted forward references are unwrapped recursively; the
+            # ``Optional`` name is added to the typing import by the emitter.
+            return "Optional[%s]" % (_type(args[0]) if args else "Any")
         case "void" | "unit" | "none" | "()":
             return "None"
         case "bool" | "boolean":
@@ -248,9 +316,32 @@ def _type_needs_any(vtype: Optional[VType],
         return True
     if kind == "duck":
         return _type(vtype, protocols) == "Any"
-    if (vtype.name or "").lower() in ("any", "object", "dynamic"):
+    if _unquote(vtype.name).lower() in ("any", "object", "dynamic"):
         return True
     return any(_type_needs_any(a, protocols) for a in vtype.args or [])
+
+
+def _typing_names_for_type(vtype: Optional[VType], protocols: Optional[tuple] = None,
+                           out: Optional[set] = None) -> set:
+    """Collect typing imports implied by one VType (and its arguments)."""
+    result = set() if out is None else out
+    vtype = _canonical(vtype)
+    if vtype is None:
+        return result
+    base = _unquote(vtype.name or vtype.original).lower()
+    args = [a for a in vtype.args if a is not None]
+    if base in ("optional", "maybe", "nullable"):
+        result.add("Optional")
+    # ``list[T]`` / ``dict[K, V]`` fall back to ``Any`` for missing arguments.
+    if base in ("list", "vec", "array", "slice", "set", "hashset") and not args:
+        result.add("Any")
+    if base in ("dict", "map", "hashmap", "dictionary") and len(args) < 2:
+        result.add("Any")
+    if _type_needs_any(vtype, protocols):
+        result.add("Any")
+    for arg in vtype.args or []:
+        _typing_names_for_type(arg, protocols, result)
+    return result
 
 
 def _annotate(em: Any, vtype: Optional[VType]) -> str:
@@ -306,12 +397,10 @@ def _has_typecheck(e: Optional[Expr]) -> bool:
 
 
 def _emit_binary(em: Any, e: Expr) -> str:
-    # Structural tests are emitted as native Python, so a boolean operator
-    # combined with one must also use Python's spelling or the result cannot
-    # be parsed.  Other programs keep the legacy byte-for-byte output.
-    op = str(e.op)
-    if op in _BOOL_OPS and (_has_typecheck(e.left) or _has_typecheck(e.right)):
-        op = _BOOL_OPS[op]
+    # IR boolean operators use the C spelling.  Python needs ``and`` / ``or``
+    # in every context (not only next to a structural check), otherwise the
+    # generated source is syntactically invalid.
+    op = _BOOL_OPS.get(str(e.op), str(e.op))
     return "%s %s %s" % (em.expr(e.left), op, em.expr(e.right))
 
 
@@ -482,8 +571,43 @@ def _emit_lambda(em: Any, e: Expr) -> str:
     return "lambda %s: %s" % (", ".join(pieces), em.expr(data.get("body")))
 
 
+def _factory_name(em: Any, node: Any) -> str:
+    """Factory spelling carried by a ``default_factory`` builtin node."""
+    if node is None:
+        return ""
+    if isinstance(node, dict):
+        kind = str(node.get("kind") or "")
+        data = node.get("data") or {}
+        args = node.get("args") or []
+        if kind in ("ident", "builtin", "new") and not args and not data:
+            return _name(_unquote(node.get("value")))
+        raw = data.get("factory") or (args[0] if args else None)
+        return _factory_name(em, raw)
+    if isinstance(node, Expr):
+        data = node.data or {}
+        if node.kind in ("ident", "builtin", "new") and not node.args and not data:
+            return _name(_unquote(node.value))
+        raw = data.get("factory") or (node.args[0] if node.args else None)
+        if isinstance(raw, Expr) and raw.kind == "lambda":
+            return em.expr(raw)
+        return _factory_name(em, raw)
+    return _name(_unquote(node))
+
+
+def _is_factory_default(node: Any) -> bool:
+    """Whether *node* is a ``default_factory`` builtin expression."""
+    if isinstance(node, Expr):
+        return node.kind == "builtin" and _unquote(node.value) == "default_factory"
+    if isinstance(node, dict):
+        return (node.get("kind") == "builtin"
+                and _unquote(node.get("value")) == "default_factory")
+    return False
+
+
 def _emit_builtin(em: Any, e: Expr) -> str:
     """Builtins are ordinary calls in Python: ``f(args)`` / ``obj.m(args)``."""
+    if _unquote(e.value) == "default_factory" and e.target is None:
+        return "field(default_factory=%s)" % _factory_name(em, e)
     name = _name(e.value)
     inner = _call_args(em, e)
     if e.target is not None:

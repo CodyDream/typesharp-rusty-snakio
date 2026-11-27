@@ -29,7 +29,7 @@ _UNARY_OPS = {ast.UAdd: "+", ast.USub: "-", ast.Not: "!", ast.Invert: "~"}
 
 _COMPARE_OPS = {
     ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=",
-    ast.Gt: ">", ast.GtE: ">=", ast.Is: "==", ast.IsNot: "!=",
+    ast.Gt: ">", ast.GtE: ">=", ast.Is: "is", ast.IsNot: "is not",
     ast.In: "in", ast.NotIn: "not in",
 }
 
@@ -139,11 +139,18 @@ class _PyParser:
     # ------------------------------------------------------------------
     @staticmethod
     def _import_nodes(node: ast.AST) -> List[Import]:
-        """One Import per imported name, preserving aliases where possible."""
+        """One Import per imported name, preserving aliases where possible.
+
+        ``from __future__ import ...`` is a Python-only compiler directive, not
+        a runtime import: it must never become an ``Import`` node (backends
+        cannot resolve a ``__future__`` module in a target language).
+        """
         if isinstance(node, ast.Import):
             return [Import(alias.name, alias.asname or "") for alias in node.names]
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
+            if module == "__future__":
+                return []
             imports: List[Import] = []
             for alias in node.names:
                 if alias.name == "*":
@@ -291,6 +298,74 @@ class _PyParser:
                     "list" if spelling in ("tuple", "set") else spelling)
         return None
 
+    @classmethod
+    def _is_simple_literal(cls, node: Optional[ast.AST]) -> bool:
+        """Whether *node* is a literal or a literal-only list/tuple/set/dict.
+
+        Used solely to decide if a module-level assignment can be recorded as
+        a ``Module.constants`` entry.  Comprehensions, calls and other computed
+        values are deliberately excluded.
+        """
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, int, float, bool, type(None)))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return (isinstance(node.operand, ast.Constant)
+                    and isinstance(node.operand.value, (int, float)))
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return all(cls._is_simple_literal(elt) for elt in node.elts)
+        if isinstance(node, ast.Dict):
+            return (all(cls._is_simple_literal(key) for key in node.keys if key is not None)
+                    and all(cls._is_simple_literal(value) for value in node.values))
+        return False
+
+    @staticmethod
+    def _constant_parts(node: ast.stmt):
+        """Return (target, annotation, value) for a simple module assignment."""
+        if isinstance(node, ast.Assign):
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                return node.targets[0], None, node.value
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                return node.target, node.annotation, node.value
+        return None, None, None
+
+    def _decorator_names(self, node) -> List[str]:
+        """Decorator spellings without the leading ``@`` (source-faithful)."""
+        return [self._unparse(deco) for deco in getattr(node, "decorator_list", [])]
+
+    @staticmethod
+    def _is_dataclass(decorators: List[str]) -> bool:
+        for spelling in decorators:
+            head = spelling.split("(", 1)[0].strip().rsplit(".", 1)[-1]
+            if head == "dataclass":
+                return True
+        return False
+
+    def _dataclass_default(self, node: Optional[ast.AST]) -> Optional[Expr]:
+        """Field initializer for a ``@dataclass`` annotated assignment.
+
+        ``field(default=x)`` maps to the expression ``x``.  ``field(default_factory=x)``
+        maps to ``Expr("builtin", value="default_factory", args=[<x>])`` where
+        ``<x>`` is an ``ident``/``builtin`` expression naming the factory.
+        """
+        if node is None:
+            return None
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "field"):
+            return self._convert_expr(node)
+        factory: Optional[Expr] = None
+        default: Optional[Expr] = None
+        for kw in node.keywords:
+            if kw.arg == "default_factory":
+                value = self._convert_expr(kw.value)
+                if (value.kind == "ident" and isinstance(value.value, str)
+                        and value.value in _BUILTIN_FUNCS):
+                    value = vibeir.builtin(value.value)
+                factory = vibeir.builtin("default_factory", args=[value])
+            elif kw.arg == "default":
+                default = self._convert_expr(kw.value)
+        return factory if factory is not None else default
+
     def _infer_param_vtype(self, name: str, body_nodes: List[ast.stmt]) -> vibeir.VType:
         """Lightweight one-level duck inference for an unannotated parameter."""
         members: Dict[str, vibeir.Member] = {}
@@ -413,6 +488,36 @@ class _PyParser:
         # the guard instead of emitting a synthetic function for it, then flag
         # the genuine main() Function below with is_entry=True.
         entry_names = self._take_main_guard(body)
+
+        # Module-level literal bindings are first-class constants.  A name that
+        # is written more than once (e.g. an accumulator updated in a loop) is
+        # a variable, not a constant: backends may render constants as
+        # immutable items, so classifying it as one would break the program.
+        write_counts: Dict[str, int] = {}
+        for sub in ast.walk(tree):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                write_counts[sub.id] = write_counts.get(sub.id, 0) + 1
+
+        # Constants are also mirrored as top-level ``var`` statements below so
+        # that backends which predate ``Module.constants`` still emit (and
+        # execute) them.
+        constants: List[Param] = []
+        constant_names: Set[str] = set()
+        for node in body:
+            target, annotation, value = self._constant_parts(node)
+            if target is None or value is None:
+                continue
+            if (target.id in constant_names
+                    or write_counts.get(target.id, 0) != 1
+                    or not self._is_simple_literal(value)):
+                continue
+            constant_names.add(target.id)
+            constants.append(Param(
+                name=target.id,
+                vtype=self._vtype(annotation),
+                expr=self._convert_expr(value),
+            ))
+        mod.constants = constants
 
         # Module docstring -> doc comment.
         if body and self._is_docstring(body[0]):
@@ -590,12 +695,25 @@ class _PyParser:
             return Stmt("block", body=[])
         if isinstance(node, ast.Expr):
             return Stmt("expr", expr=self._convert_expr(node.value))
+        if isinstance(node, ast.Try):
+            return self._convert_try(node, known)
+        if isinstance(node, ast.Raise):
+            expr = self._convert_expr(node.exc) if node.exc is not None else None
+            if expr is not None and node.cause is not None:
+                # ``raise E from cause``: keep the cause in the existing
+                # language-neutral Expr.data payload (no new IR field).
+                expr.data["cause"] = self._convert_expr(node.cause)
+            return Stmt("raise", expr=expr)
+        if isinstance(node, ast.Assert):
+            return Stmt("assert", cond=self._convert_expr(node.test),
+                        expr=(self._convert_expr(node.msg)
+                              if node.msg is not None else None))
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             # Imports are hoisted to Module.imports by _collect_imports; they
             # must never appear inside a statement body.
             return None
 
-        # Everything else (try/with/raise/assert/global/etc.) is kept verbatim.
+        # Everything else (with/global/except*/etc.) is kept verbatim.
         return Stmt("raw", raw=self._unparse(node))
 
     def _body(self, nodes: List[ast.stmt], known: Set[str], start_line: int,
@@ -611,6 +729,98 @@ class _PyParser:
                 else:
                     out.append(Stmt("raw", raw=self._unparse(sub)))  # type: ignore[arg-type]
         return out
+
+    # ------------------------------------------------------------------
+    # structured exception handling / assertions
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _last_stmt_line(nodes: List[ast.stmt], fallback: int) -> int:
+        """Last source line occupied by *nodes* (or *fallback* when empty)."""
+        if not nodes:
+            return fallback
+        return max(getattr(n, "end_lineno", None) or getattr(n, "lineno", fallback)
+                   for n in nodes)
+
+    @staticmethod
+    def _add_clause_comments(body: List[Stmt],
+                             comments: List[Comment]) -> List[Stmt]:
+        """Attach comments from an ``except``/``else``/``finally`` header line."""
+        if not comments:
+            return body
+        if body:
+            body[0].comments.extend(comments)
+            return body
+        return [Stmt("comment", comments=[cmt]) for cmt in comments]
+
+    def _clause_header_line(self, node: ast.Try, keyword: str,
+                            body: List[ast.stmt]) -> int:
+        """Source line of an ``else:`` / ``finally:`` clause header, or 0."""
+        if not body:
+            return 0
+        first = getattr(body[0], "lineno", node.lineno)
+        for lineno in range(first - 1, node.lineno, -1):
+            if lineno < 1 or lineno > len(self.lines):
+                continue
+            text = self.lines[lineno - 1]
+            indent = len(text) - len(text.lstrip())
+            if (text.lstrip().startswith(keyword + ":")
+                    and indent == node.col_offset):
+                return lineno
+        return 0
+
+    def _convert_try(self, node: ast.Try, known: Set[str]) -> Stmt:
+        """Convert ``try`` / ``except`` / ``else`` / ``finally`` to structured IR.
+
+        Clause boundaries are derived from the last statement of each clause so
+        that comments between clauses become leading comments of the following
+        clause instead of being swallowed by the guarded body.
+        """
+        start = node.lineno                 # the ``try:`` line
+        prev_end = start
+
+        body = self._body(
+            node.body, known, prev_end, self._last_stmt_line(node.body, prev_end))
+        prev_end = self._last_stmt_line(node.body, prev_end)
+
+        handlers: List[dict] = []
+        for handler in node.handlers:
+            handler_body = self._body(
+                handler.body, known, prev_end,
+                self._last_stmt_line(handler.body, prev_end))
+            header_line = getattr(handler, "lineno", start)
+            handler_body = self._add_clause_comments(
+                handler_body, self.inline.pop(header_line, []))
+            prev_end = self._last_stmt_line(handler.body, prev_end)
+            handlers.append({
+                "type": (self._convert_expr(handler.type)
+                         if handler.type is not None else None),
+                "name": handler.name,
+                "body": handler_body,
+            })
+
+        orelse: List[Stmt] = []
+        if node.orelse:
+            orelse = self._body(
+                node.orelse, known, prev_end,
+                self._last_stmt_line(node.orelse, prev_end))
+            prev_end = self._last_stmt_line(node.orelse, prev_end)
+            header_line = self._clause_header_line(node, "else", node.orelse)
+            if header_line:
+                orelse = self._add_clause_comments(
+                    orelse, self.inline.pop(header_line, []))
+
+        finalbody: List[Stmt] = []
+        if node.finalbody:
+            finalbody = self._body(
+                node.finalbody, known, prev_end,
+                self._last_stmt_line(node.finalbody, prev_end))
+            header_line = self._clause_header_line(node, "finally", node.finalbody)
+            if header_line:
+                finalbody = self._add_clause_comments(
+                    finalbody, self.inline.pop(header_line, []))
+
+        return Stmt("try", body=body, handlers=handlers,
+                    orelse=orelse, finalbody=finalbody)
 
     def _convert_assign(self, target: ast.AST, annotation: Optional[ast.AST],
                         value: Optional[ast.AST], known: Set[str]) -> Stmt:
@@ -650,9 +860,12 @@ class _PyParser:
             params.append(Param(name="**" + node.args.kwarg.arg,
                                 vtype=self._vtype(node.args.kwarg.annotation)))
 
+        decorators = self._decorator_names(node)
         comments: List[Comment] = []
-        for deco in node.decorator_list:
-            comments.append(vibeir.comment("@" + self._unparse(deco), style="line",
+        for spelling in decorators:
+            # Keep the legacy comment spelling: backends render decorators
+            # from comments, so removing it would change generated output.
+            comments.append(vibeir.comment("@" + spelling, style="line",
                                            placement="before"))
 
         body_nodes: List[ast.stmt] = list(node.body)
@@ -685,12 +898,16 @@ class _PyParser:
             receiver=receiver,
             is_constructor=node.name == "__init__",
             is_stringify=node.name == "__str__",
+            decorators=decorators,
         )
 
     def _convert_class(self, node: ast.ClassDef) -> TypeDecl:
+        decorators = self._decorator_names(node)
+        is_dataclass = self._is_dataclass(decorators)
         comments: List[Comment] = []
-        for deco in node.decorator_list:
-            comments.append(vibeir.comment("@" + self._unparse(deco), style="line",
+        for spelling in decorators:
+            # Backends currently render decorators from these comments.
+            comments.append(vibeir.comment("@" + spelling, style="line",
                                            placement="before"))
         if node.bases or node.keywords:
             parts = [self._unparse(b) for b in node.bases]
@@ -724,16 +941,19 @@ class _PyParser:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 continue  # hoisted to Module.imports, never a class member
             if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                add_field(stmt.target.id, self._vtype(stmt.annotation),
-                          self._convert_expr(stmt.value) if stmt.value is not None else None)
+                default = (self._dataclass_default(stmt.value) if is_dataclass
+                           else self._convert_expr(stmt.value)
+                           if stmt.value is not None else None)
+                add_field(stmt.target.id, self._vtype(stmt.annotation), default)
             elif isinstance(stmt, ast.Assign):
                 targets = [t for t in stmt.targets if isinstance(t, ast.Name)]
                 if targets:
                     vtype = self._infer_vtype_from_expr(stmt.value)
                     for target in targets:
-                        add_field(target.id, vtype,
-                                  self._convert_expr(stmt.value)
-                                  if stmt.value is not None else None)
+                        default = (self._dataclass_default(stmt.value) if is_dataclass
+                                   else self._convert_expr(stmt.value)
+                                   if stmt.value is not None else None)
+                        add_field(target.id, vtype, default)
                 else:
                     comments.append(vibeir.comment(self._unparse(stmt), style="line",
                                                    placement="after"))
@@ -745,7 +965,8 @@ class _PyParser:
 
         kind = "protocol" if node.name in self._protocols else "class"
         decl = TypeDecl(name=node.name, kind=kind, fields=fields,
-                        methods=methods, comments=comments)
+                        methods=methods, comments=comments,
+                        decorators=decorators)
 
         # The structural contract is also exposed as Member nodes on the
         # declaration itself (protocols already resolved in _scan_protocols).

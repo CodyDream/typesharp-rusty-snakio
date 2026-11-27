@@ -199,6 +199,14 @@ def _split_top_level(text: str) -> List[str]:
     return parts
 
 
+def _strip_quotes(text: Any) -> str:
+    """Remove Python forward-reference quotes from a type spelling."""
+    value = str(text or "").strip()
+    while len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value
+
+
 def _map_type(vtype: Optional[vibeir.VType], default: str = "auto") -> str:
     """Map a canonical VType to its C++ spelling."""
     if vtype is None:
@@ -212,7 +220,7 @@ def _map_type(vtype: Optional[vibeir.VType], default: str = "auto") -> str:
     if getattr(vtype, "kind", "nominal") == "duck":
         return "auto"
 
-    name = (vtype.name or "").strip()
+    name = _strip_quotes(vtype.name or vtype.original or "")
 
     # Python-style subscripts (``list[Task]``, ``dict[str, int]``) are left
     # verbatim by ``vibeir.parse_type``.  Normalise them here so they never
@@ -230,10 +238,18 @@ def _map_type(vtype: Optional[vibeir.VType], default: str = "auto") -> str:
             val = mapped[1] if len(mapped) > 1 else "std::string"
             return "std::map<%s, %s>" % (key, val)
         if base == "optional":
-            return mapped[0] if mapped else default
+            return "std::optional<%s>" % (mapped[0] if mapped else default)
         name = head.strip()
 
-    canonical = name.lower()
+    canonical = name.lower().replace("typing.", "")
+
+    # ``Optional[T]`` may also arrive as a VType with ``args`` instead of a
+    # bracketed spelling.  Both forms map to the standard C++ wrapper.
+    if canonical in ("optional", "maybe") or canonical.endswith(".optional"):
+        inner = vtype.args[0] if vtype.args else vibeir.VType("any")
+        if _strip_quotes(inner.name or "").lower() in ("none", "void", "nonetype"):
+            inner = vibeir.VType("any")
+        return "std::optional<%s>" % _map_type(inner, default="std::string")
 
     if canonical == "void":
         return "void"
