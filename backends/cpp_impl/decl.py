@@ -298,17 +298,29 @@ def _emit_function(fn: vibeir.Function, level: int = 0, ctx=None,
                 _requires_expr_inline(getattr(p.vtype, "members", None) or [], tname)
             )
 
+    local_types = _local_types(fn, member_types)
     fn_ctx = with_ctx(
         ctx,
         receiver=receiver,
         function=fn,
         class_name=class_name or (ctx.class_name if ctx else ""),
         level=level + 1,
-        types=_local_types(fn, member_types),
+        types=local_types,
         member_types=member_types,
         expected_type="",
         duck_params=duck_params,
     )
+    # The lightweight _expr_type() inference used by _local_types() does not
+    # understand comprehensions, sorted(), dict literals or min()/max().
+    # Type those locals with the full expression helper so downstream member
+    # access (``item.count``), indexing (``counts[0]``) and f-string
+    # interpolation know the real element type instead of silently using auto.
+    for st in _all_stmts(fn.body):
+        if (st.kind == "var" and st.expr is not None
+                and st.name not in local_types):
+            inferred = _expr_cpp_type(st.expr, fn_ctx)
+            if inferred and inferred != "auto":
+                local_types[st.name] = inferred
 
     params: List[str] = []
     for p in fn.params or []:

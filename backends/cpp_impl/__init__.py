@@ -89,6 +89,11 @@ class EmitContext:
     # Both maps are name -> already-mapped C++ type.
     method_returns: Dict[str, str] = field(default_factory=dict)
     function_returns: Dict[str, str] = field(default_factory=dict)
+    # Class name -> {member name: C++ type}, collected from every TypeDecl in
+    # the module.  Lets expression typing resolve ``loop_var.field`` (e.g. the
+    # ``item.count`` inside a comprehension) without inventing a type for the
+    # loop variable's class.
+    class_members: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
 
 def with_ctx(ctx: Optional[EmitContext], **changes: Any) -> EmitContext:

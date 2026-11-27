@@ -9,7 +9,7 @@ from typing import Any, List
 
 from vibeir import Stmt
 
-from .expr import _name
+from .expr import _is_dict_expr, _is_dict_type, _name
 
 # Keep this module importable on its own when the project root is on sys.path;
 # expr.py performs the direct-execution sys.path bootstrap.
@@ -19,12 +19,25 @@ from .expr import _name
 # statement handlers
 # ---------------------------------------------------------------------------
 
+def _remember_dict(em: Any, name: object, expr: Any, vtype: Any = None) -> None:
+    """Track a name that now holds a dict for later ``.get`` / ``in`` rendering."""
+    text = str(name if name is not None else "").strip()
+    if not text:
+        return
+    names = getattr(em, "dict_names", None)
+    if names is None:
+        names = em.dict_names = set()
+    if _is_dict_expr(em, expr) or _is_dict_type(vtype):
+        names.add(text)
+
+
 def _emit_var(em: Any, st: Stmt, indent: int) -> None:
     name = _name(st.name)
     keyword = "const" if not st.mutable else "let"
     if st.expr is None:  # const requires an initializer
         keyword = "let"
     annotation = (": " + em.type_text(st.vtype)) if st.vtype is not None else ""
+    _remember_dict(em, st.name, st.expr, st.vtype)
     if st.expr is not None:
         em.add(indent, "%s %s%s = %s;" % (
             keyword, name, annotation, em.expr(st.expr)))
@@ -33,8 +46,11 @@ def _emit_var(em: Any, st: Stmt, indent: int) -> None:
 
 
 def _emit_assign(em: Any, st: Stmt, indent: int) -> None:
+    target = st.target
+    if target is not None and getattr(target, "kind", None) == "ident":
+        _remember_dict(em, target.value, st.expr)
     rhs = em.expr(st.expr) if st.expr is not None else "null"
-    em.add(indent, "%s = %s;" % (em.expr(st.target), rhs))
+    em.add(indent, "%s = %s;" % (em.expr(target), rhs))
 
 
 def _emit_expr(em: Any, st: Stmt, indent: int) -> None:
@@ -128,7 +144,10 @@ class StmtMixin:
         child.class_names = getattr(self, "class_names", set())
         child.protocol_members_map = getattr(self, "protocol_members_map", {})
         child.print_types = getattr(self, "print_types", None)
+        child.dict_names = set(getattr(self, "dict_names", ()))
         child.stmts(body or [], indent)
+        # A dict assigned in a nested block is still a dict afterwards.
+        getattr(self, "dict_names", set()).update(child.dict_names)
         return child.lines
 
     def braced_body(self, body: List[Stmt], indent: int) -> List[str]:

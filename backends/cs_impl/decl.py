@@ -532,8 +532,12 @@ def _class_decl(
             if declared is not None:
                 spelling_type = _cs_type(declared, ctx=_context(ctx))
             initializer = (" = " + expr(ctx, default)) if default is not None else ""
-            lines.append("%s    public %s %s { get; set; }%s;" % (
-                ind, spelling_type, name, initializer,
+            # A property's accessor block already terminates the declaration;
+            # a trailing `;` here is CS1597.  Only an auto-property initializer
+            # (a plain field default moved onto the property) needs its own `;`.
+            suffix = initializer + ";" if initializer else ""
+            lines.append("%s    public %s %s { get; set; }%s" % (
+                ind, spelling_type, name, suffix,
             ))
         elif default is not None:
             lines.append("%s    public %s %s = %s;" % (

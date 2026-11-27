@@ -125,6 +125,98 @@ def _mget(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+# ---------------------------------------------------------------------------
+# Python dict support
+# ---------------------------------------------------------------------------
+# A Python dict is rendered as a plain JS object literal.  That keeps ordinary
+# ``d[key]`` indexing (``obj[key]``) and ``key in d`` working verbatim, and it
+# matches the ``Record<K, V>`` spelling already used by ``_type``.  Only the
+# Python-specific operations (``.get`` and the strict ``in`` test) need a small
+# translation, and they are limited to expressions known to hold a dict.
+
+def _is_dict_constructor(value: object) -> bool:
+    return str(value if value is not None else "").strip().lower() == "dict"
+
+
+def _is_dict_new(e: Any) -> bool:
+    """Whether *e* is the frontend's ``Expr('new', value='dict', args=...)``."""
+    return (isinstance(e, Expr) and e.kind == "new"
+            and _is_dict_constructor(e.value))
+
+
+def _is_dict_type(vtype: Optional[VType]) -> bool:
+    """Whether a type annotation denotes a Python dict / mapping."""
+    vtype = _canonical(vtype)
+    if vtype is None:
+        return False
+    return (str(getattr(vtype, "name", "") or "").strip().lower()
+            in ("dict", "map", "hashmap", "dictionary"))
+
+
+def _is_dict_expr(em: Any, e: Any) -> bool:
+    """Best-effort check that an expression evaluates to a Python dict."""
+    if _is_dict_new(e):
+        return True
+    if isinstance(e, Expr):
+        if e.kind == "builtin" and e.target is None and _is_dict_constructor(e.value):
+            return True
+        if e.kind == "ident":
+            return str(e.value) in (getattr(em, "dict_names", None) or set())
+        if e.kind == "cast":
+            return _is_dict_type(e.vtype)
+    return False
+
+
+def _dict_key(em: Any, key: Any) -> str:
+    """Render a dict-literal key as a JS object property key."""
+    if (isinstance(key, Expr) and key.kind == "literal"
+            and isinstance(key.value, str)):
+        return _literal(key.value)
+    # Numbers, booleans, None and computed keys all become computed property
+    # names, which JS coerces to strings exactly like ``d[key]`` indexing does.
+    return "[%s]" % (em.expr(key) if key is not None else "null")
+
+
+def _emit_dict_literal(em: Any, e: Expr) -> str:
+    """Render ``Expr('new', value='dict')`` as a valid TS object literal."""
+    parts: List[str] = []
+    for arg in e.args or []:
+        if isinstance(arg, Expr) and arg.kind == "binary" and arg.op == ":":
+            key, value = arg.left, arg.right
+            if (isinstance(key, Expr) and key.kind == "literal"
+                    and key.value is None and _is_dict_expr(em, value)):
+                # ``{**other}``: copy the other mapping into this one.  A real
+                # ``None`` key also arrives as literal(None), but its value is
+                # not a mapping, so it takes the computed-key path below.
+                parts.append("...%s" % _safe_target(
+                    em.expr(value) if value is not None else "{}"))
+                continue
+            parts.append("%s: %s" % (
+                _dict_key(em, key), em.expr(value) if value is not None else "null"))
+        else:
+            # Unexpected shape; keep a best-effort, syntactically valid entry.
+            parts.append("...%s" % _safe_target(em.expr(arg)))
+    return "{" + ", ".join(parts) + "}"
+
+
+def _emit_dict_get(em: Any, e: Expr) -> str:
+    """Python ``d.get(key[, default])`` with Python's own-key semantics."""
+    args = list(e.args or [])
+    target = _safe_target(em.expr(e.target))
+    key = em.expr(args[0]) if args else "null"
+    default = em.expr(args[1]) if len(args) > 1 else "null"
+    return ("(Object.prototype.hasOwnProperty.call(%s, %s) ? %s[%s] : %s)"
+            % (target, key, target, key, default))
+
+
+def _emit_dict_contains(em: Any, e: Expr, negate: bool) -> str:
+    """Python ``key in d`` / ``key not in d`` (own keys only)."""
+    target = _safe_target(em.expr(e.right))
+    key = em.expr(e.left)
+    test = "Object.prototype.hasOwnProperty.call(%s, %s)" % (target, key)
+    return ("!" + test) if negate else test
+
+
 def _member_name(member: Any) -> str:
     return str(_mget(member, "name", "") or "").strip()
 
@@ -591,9 +683,11 @@ def _emit_ident(em: Any, e: Expr) -> str:
 
 
 def _emit_binary(em: Any, e: Expr) -> str:
+    op = e.op
+    if op in ("in", "not in") and _is_dict_expr(em, e.right):
+        return _emit_dict_contains(em, e, negate=(op == "not in"))
     left = em.expr(e.left)
     right = em.expr(e.right)
-    op = e.op
     match op:
         case "//":  # no floor-division operator in TS
             return "Math.floor(%s / %s)" % (left, right)
@@ -623,6 +717,10 @@ def _emit_call(em: Any, e: Expr) -> str:
     if (target is not None and target.kind == "ident"
             and str(target.value) in getattr(em, "class_names", ())):
         return "new %s(%s)" % (_name(target.value), args)
+    if (target is not None and target.kind == "ident"
+            and str(target.value).strip() in ("min", "max")):
+        # Handles IR from other frontends that keeps min/max as plain calls.
+        return "Math.%s(%s)" % (str(target.value).strip(), args)
     return "%s(%s)" % (em.expr(target), args)
 
 
@@ -636,6 +734,8 @@ def _emit_index(em: Any, e: Expr) -> str:
 
 
 def _emit_new(em: Any, e: Expr) -> str:
+    if _is_dict_new(e):
+        return _emit_dict_literal(em, e)
     vtype = vibeir.parse_type(str(e.value))
     cls = _constructor(vtype, e.value)
     args = ", ".join(em.expr(a) for a in e.args or [])
@@ -735,15 +835,78 @@ def _emit_sum(em: Any, e: Expr) -> str:
     return "%s.reduce((a, b) => a + b, 0)" % em.expr(arg)
 
 
+def _emit_minmax(em: Any, e: Expr, func: str) -> str:
+    """Python ``min`` / ``max`` -> ``Math.min`` / ``Math.max``.
+
+    A single iterable argument is spread (arrays and generator/list
+    comprehensions alike); a ``key=`` function is applied through a ``reduce``
+    so the original element, not its key, is returned.
+    """
+    args = list(e.args or [])
+    kwargs = (e.data or {}).get("kwargs") or {}
+    key = kwargs.get("key")
+    default = kwargs.get("default")
+    cmp_op = "<" if func == "Math.min" else ">"
+    if len(args) == 1:
+        arg = args[0]
+        if isinstance(arg, Expr) and arg.kind == "comprehension":
+            text = _comp_chain(em, arg.data or {})
+        else:
+            text = em.expr(arg)
+        left = right = kfun = None
+        if isinstance(key, Expr) and key.kind == "lambda":
+            kdata = key.data or {}
+            params = kdata.get("params") or []
+            param = params[0] if params else "x"
+            body = kdata.get("body")
+            left = _emit_with_ident_override(em, body, param, "a")
+            right = _emit_with_ident_override(em, body, param, "b")
+        elif key is not None:
+            kfun = _safe_target(em.expr(key))
+
+        def reduce_over(array_text: str) -> str:
+            if left is not None:
+                return ("%s.reduce((a, b) => (%s) %s (%s) ? a : b)"
+                        % (array_text, left, cmp_op, right))
+            if kfun is not None:
+                return ("%s.reduce((a, b) => %s(a) %s %s(b) ? a : b)"
+                        % (array_text, kfun, cmp_op, kfun))
+            return "%s(...%s)" % (func, array_text)
+
+        if default is not None:
+            # ``min(items, default=d)``: evaluate the iterable only once.
+            return ("((__vibe_items) => __vibe_items.length ? (%s) : %s)(%s)"
+                    % (reduce_over("__vibe_items"), em.expr(default),
+                       _safe_target(text)))
+        return reduce_over(_safe_target(text))
+    return "%s(%s)" % (func, ", ".join(em.expr(a) for a in args))
+
+
 def _emit_builtin(em: Any, e: Expr) -> str:
     name = str(e.value or "")
     if e.target is not None:
+        if name == "get" and _is_dict_expr(em, e.target):
+            return _emit_dict_get(em, e)
         method = _BUILTIN_METHOD_MAP.get(name, _field_name(name))
         return "%s.%s(%s)" % (em.expr(e.target), method, _call_args(em, e))
     args = list(e.args or [])
+    if name == "dict":
+        kwargs = (e.data or {}).get("kwargs") or {}
+        if not args and not kwargs:
+            return "{}"
+        pieces = ["%s: %s" % (_string(k), em.expr(v)) for k, v in kwargs.items()]
+        if args:
+            pieces.insert(0, "...%s" % _safe_target(em.expr(args[0])))
+        return "{" + ", ".join(pieces) + "}"
+    if name == "min":
+        return _emit_minmax(em, e, "Math.min")
+    if name == "max":
+        return _emit_minmax(em, e, "Math.max")
     if name == "print":
         return "console.log(%s)" % _print_args(em, e)
     if name == "len":
+        if args and _is_dict_expr(em, args[0]):
+            return "Object.keys(%s).length" % _safe_target(em.expr(args[0]))
         return "(%s).length" % (em.expr(args[0]) if args else "[]")
     if name == "sum":
         return _emit_sum(em, e)

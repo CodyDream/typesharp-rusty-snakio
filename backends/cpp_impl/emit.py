@@ -17,7 +17,7 @@ from . import (
     _include_line,
     _map_type,
 )
-from .decl import _emit_function, _emit_type
+from .decl import _emit_function, _emit_type, _infer_member_types
 from .expr import _is_print
 from .stmt import _stmts_have_print
 
@@ -198,9 +198,11 @@ def emit(module: vibeir.Module) -> str:
     if any(e.kind == "new" and str(e.value or "").lower() == "dict"
            for e in exprs):
         add_include("map")
-    if any(e.kind == "builtin" and e.value in
-           ("sorted", "sort", "remove", "reverse", "count", "index", "find")
-           for e in exprs):
+    if (any(e.kind == "builtin" and e.value in
+            ("sorted", "sort", "remove", "reverse", "count", "index", "find",
+             "min", "max") for e in exprs)
+            or any(e.kind == "binary" and str(e.op or "").strip() in ("in", "not in")
+                   for e in exprs)):
         add_include("algorithm")
     if any(e.kind == "builtin" and e.value == "sum" for e in exprs):
         add_include("numeric")
@@ -278,6 +280,13 @@ def emit(module: vibeir.Module) -> str:
             remember_return(method_returns, name,
                             _field_value(method, "return_type", None))
 
+    # Inferred class member types make ``item.count`` typeable inside
+    # comprehensions and loops over user-defined classes.
+    class_members = {
+        td.name: _infer_member_types(td)
+        for td in module.types or [] if td.kind != "protocol"
+    }
+
     root_ctx = EmitContext(
         functions=functions,
         class_names={td.name for td in module.types or []},
@@ -286,6 +295,7 @@ def emit(module: vibeir.Module) -> str:
         stringify_classes=stringify_classes,
         method_returns=method_returns,
         function_returns=function_returns,
+        class_members=class_members,
     )
 
     lines: List[str] = []

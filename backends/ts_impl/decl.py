@@ -14,6 +14,7 @@ from .expr import (
     Expr,
     _field_name,
     _is_decl_member,
+    _is_dict_type,
     _iter_decl_members,
     _literal,
     _mget,
@@ -178,6 +179,8 @@ class DeclMixin:
         for p in params:
             n = _param_name(_mget(p, "name", ""))
             vt = _mget(p, "vtype", None)
+            if _is_dict_type(vt):
+                getattr(self, "dict_names", set()).add(n)
             piece = "%s: %s" % (n, self.type_text(vt)) if vt else n
             default = _mget(p, "default", None)
             if default is not None:

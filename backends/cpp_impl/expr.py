@@ -20,6 +20,7 @@ from . import (
     _map_type,
     _op,
     _quote,
+    _split_top_level,
     with_ctx,
 )
 from .duck import (
@@ -92,7 +93,12 @@ def _print_arg(expr: vibeir.Expr, ctx: Optional[EmitContext] = None) -> str:
     text = _emit_expr(expr, ctx)
     cpp_type = _expr_cpp_type(expr, ctx)
     if cpp_type and cpp_type in _stringify_classes(ctx):
-        return "%s.to_string()" % text
+        text = "%s.to_string()" % text
+    # A conditional's ``?:`` binds more loosely than ``<<``; without grouping
+    # the whole expression, ``cout << cond ? a : b << endl`` is parsed as
+    # ``(cout << cond) ? a : (b << endl)`` and fails to compile.
+    if expr.kind == "conditional":
+        text = "(%s)" % text
     return text
 
 
@@ -134,6 +140,47 @@ def _elem_type(text: str) -> str:
     if value.startswith(prefix) and value.endswith(">"):
         return value[len(prefix):-1].strip()
     return ""
+
+
+def _map_kv_types(text: str):
+    """Return ``(key, value)`` for a ``std::map<K, V>`` spelling.
+
+    Both entries are empty when *text* is not a std::map.  ``_split_top_level``
+    keeps nested spellings such as ``std::map<std::string, std::vector<int>>``
+    intact.
+    """
+    value = (text or "").strip()
+    prefix = "std::map<"
+    if not (value.startswith(prefix) and value.endswith(">")):
+        return "", ""
+    args = _split_top_level(value[len(prefix):-1])
+    if not args:
+        return "", ""
+    return args[0], (args[1] if len(args) > 1 else "")
+
+
+def _dict_types(expr: vibeir.Expr, ctx: Optional[EmitContext] = None):
+    """Pick C++ key/value types for a Python dict literal.
+
+    The types come from the literal's entries first, falling back to an
+    ``expected_type`` hint (e.g. an annotated variable) and finally to
+    ``std::string`` for both, which keeps bare/empty dicts valid C++.
+    """
+    key_type = ""
+    val_type = ""
+    for entry in expr.args or []:
+        if (isinstance(entry, vibeir.Expr) and entry.kind == "binary"
+                and str(entry.op or "").strip() == ":"):
+            if not key_type:
+                key_type = _expr_cpp_type(entry.left, ctx)
+            if not val_type:
+                val_type = _expr_cpp_type(entry.right, ctx)
+        if key_type and val_type:
+            break
+    expected = ctx.expected_type if isinstance(ctx, EmitContext) else ""
+    expected_key, expected_val = _map_kv_types(expected)
+    return (key_type or expected_key or "std::string",
+            val_type or expected_val or "std::string")
 
 
 def _literal_cpp_type(value) -> str:
@@ -184,6 +231,17 @@ def _expr_cpp_type(expr: Optional[vibeir.Expr],
                         return _map_type(rt, default="") if rt is not None else ""
                     at = _ensure_vtype(_m_get(member, "vtype", None))
                     return _map_type(at, default="") if at is not None else ""
+        # A loop variable (or any local) whose C++ type is a generated class:
+        # resolve ``item.count`` against that class's inferred member types.
+        # This is what lets comprehensions over ``std::vector<Book>`` build a
+        # ``std::vector<int>`` when the element expression is ``item.count``.
+        if (ctx is not None and expr.target is not None
+                and expr.target.kind == "ident"):
+            owner = (ctx.types or {}).get(str(expr.target.value), "")
+            members = (ctx.class_members or {}).get(owner) or {}
+            mapped = members.get(str(expr.value), "")
+            if mapped:
+                return mapped
         return ""
     if kind == "fstring":
         return "std::string"
@@ -197,8 +255,27 @@ def _expr_cpp_type(expr: Optional[vibeir.Expr],
             return "double"
         if name == "sum":
             return "int"
+        if name in ("min", "max") and (expr.args or []):
+            # min(a, b) / min_element both produce the element type, which is
+            # needed to wrap the result in std::to_string inside f-strings.
+            for arg in expr.args:
+                mapped = _expr_cpp_type(arg, ctx)
+                if mapped and mapped != "auto":
+                    return mapped
+            return ""
         if name == "sorted" and (expr.args or []):
             return _expr_cpp_type(expr.args[0], ctx)
+    if kind == "index":
+        owner = _expr_cpp_type(expr.target, ctx)
+        elem = _elem_type(owner)
+        if elem:
+            return elem
+        _key, mapped = _map_kv_types(owner)
+        if mapped:
+            return mapped
+        if owner == "std::string":
+            return "char"
+        return ""
     if kind == "conditional":
         return _expr_cpp_type(expr.data.get("then"), ctx)
     if kind == "comprehension":
@@ -209,6 +286,9 @@ def _expr_cpp_type(expr: Optional[vibeir.Expr],
         value = str(expr.value or "")
         if value == "list":
             return "std::vector<%s>" % _vector_elem_type(ctx, expr, expr.args or [])
+        if value == "dict":
+            key, val = _dict_types(expr, ctx)
+            return "std::map<%s, %s>" % (key, val)
         return _NEW_ALIASES.get(value.lower(), value)
     if kind == "binary":
         if expr.op == ":":
@@ -261,17 +341,36 @@ def _vector_elem_type(ctx: Optional[EmitContext], expr: vibeir.Expr,
 
 def _comprehension_elem_type(expr: vibeir.Expr,
                              ctx: Optional[EmitContext] = None) -> str:
-    """Element type used for a list comprehension's ``std::vector<T>``."""
+    """Element type used for a list comprehension's ``std::vector<T>``.
+
+    Prefer the type of the produced element (``elt``) over the type of the
+    source container: ``[item.count for item in catalogue]`` must build a
+    ``std::vector<int>``, not a ``std::vector<Book>``.  The comprehension's
+    loop variable is temporarily typed from the source container so that
+    member accesses such as ``item.count`` resolve against the generated
+    class's inferred member types.
+    """
     data = expr.data or {}
     fn = ctx.function if ctx else None
     if fn is not None and fn.return_type is not None:
         elem = _elem_type(_map_type(fn.return_type))
         if elem:
             return elem
-    elem = _elem_type(_expr_cpp_type(data.get("iter"), ctx))
-    if elem:
-        return elem
-    elem = _expr_cpp_type(data.get("elt"), ctx)
+
+    iter_elem = _elem_type(_expr_cpp_type(data.get("iter"), ctx))
+    elt = data.get("elt")
+    if isinstance(ctx, EmitContext) and elt is not None:
+        child_types = dict(ctx.types or {})
+        var = str(data.get("var") or "")
+        if var and iter_elem:
+            child_types[var] = iter_elem
+        child = with_ctx(ctx, types=child_types)
+        elt_type = _expr_cpp_type(elt, child)
+        if elt_type and elt_type != "auto":
+            return elt_type
+    if iter_elem:
+        return iter_elem
+    elem = _expr_cpp_type(elt, ctx)
     return elem or "auto"
 
 
@@ -304,9 +403,21 @@ def _emit_ident(expr: vibeir.Expr, ctx=None) -> str:
 
 
 def _emit_binary(expr: vibeir.Expr, ctx=None) -> str:
+    op = str(expr.op or "").strip()
     left = _emit_expr(expr.left, ctx)
     right = _emit_expr(expr.right, ctx)
-    return "%s %s %s" % (left, _op(expr.op), right)
+    if op in ("in", "not in"):
+        # Python membership -> an explicit C++ search.  ``std::map`` has no
+        # operator/algorithm overload for ``in``, so use find(); vectors and
+        # strings use std::find().  ``not in`` simply negates the test.
+        container_type = _expr_cpp_type(expr.right, ctx)
+        if container_type.startswith("std::map<"):
+            found = "(%s).find(%s) != (%s).end()" % (right, left, right)
+        else:
+            found = ("std::find((%s).begin(), (%s).end(), %s) != (%s).end()"
+                     % (right, right, left, right))
+        return "!(%s)" % found if op == "not in" else found
+    return "%s %s %s" % (left, _op(op), right)
 
 
 def _emit_unary(expr: vibeir.Expr, ctx=None) -> str:
@@ -390,6 +501,23 @@ def _emit_new(expr: vibeir.Expr, ctx=None) -> str:
         if not args:
             return "std::vector<%s>{}" % elem
         return "std::vector<%s>{%s}" % (elem, rendered_args)
+    if type_name == "dict":
+        # A Python dict literal is a sequence of ``key: value`` entries (the
+        # frontend models each one as binary(':')).  std::map has no Python
+        # constructor, so build it from an initializer_list of pairs instead.
+        # Empty dicts become ``std::map<K, V>{}``; types come from the literal
+        # itself, an annotated-variable hint, or a std::string fallback.
+        key_type, val_type = _dict_types(expr, ctx)
+        entries = []
+        for entry in args:
+            if (isinstance(entry, vibeir.Expr) and entry.kind == "binary"
+                    and str(entry.op or "").strip() == ":"):
+                entries.append("{%s, %s}" % (_emit_expr(entry.left, ctx),
+                                             _emit_expr(entry.right, ctx)))
+            else:
+                entries.append(_emit_expr(entry, ctx))
+        return "std::map<%s, %s>{%s}" % (
+            key_type, val_type, ", ".join(entries))
     type_name = _NEW_ALIASES.get(type_name.lower(), type_name)
     return "%s(%s)" % (type_name, rendered_args)
 
@@ -532,6 +660,51 @@ def _emit_sorted(expr: vibeir.Expr, ctx=None) -> str:
     return "\n".join(lines)
 
 
+def _emit_minmax(expr: vibeir.Expr, ctx=None) -> str:
+    """Map Python ``min``/``max`` to ``std::min``/``std::max``.
+
+    Two (or more) positional values become a std::min/std::max call.  A single
+    iterable is handled with the matching ``*_element`` algorithm so that
+    ``min(values)`` stays readable and needs no extra helper injection.
+    """
+    fn = "std::min" if str(expr.value or "") == "min" else "std::max"
+    args = expr.args or []
+    if not args:
+        return "0"
+    if len(args) == 1:
+        source = _emit_expr(args[0], ctx)
+        container = _expr_cpp_type(args[0], ctx)
+        if (container.startswith("std::vector<")
+                or container.startswith("std::map<")
+                or container == "std::string"):
+            # Bind the iterable once: emitting ``source`` into both begin()
+            # and end() would create two distinct temporaries for a literal
+            # such as ``min([7, 4, 6])`` and compare iterators from different
+            # ranges (undefined behaviour / MSVC debug assertion).
+            return ("([](auto&& __range) { return *%s_element("
+                    "__range.begin(), __range.end()); })(%s)" % (fn, source))
+        return source
+    rendered = ", ".join(_emit_expr(arg, ctx) for arg in args)
+    if len(args) == 2:
+        return "%s(%s)" % (fn, rendered)
+    return "%s({%s})" % (fn, rendered)
+
+
+def _emit_dict_get(target_expr: Optional[vibeir.Expr], args, ctx=None) -> str:
+    """Render ``mapping.get(key[, default])`` without a Python dict at runtime."""
+    text = _emit_expr(target_expr, ctx)
+    if not args:
+        return text
+    key = _emit_expr(args[0], ctx)
+    _key_type, val_type = _map_kv_types(_expr_cpp_type(target_expr, ctx))
+    if len(args) > 1:
+        default = _emit_expr(args[1], ctx)
+    else:
+        default = "%s{}" % (val_type or "std::string")
+    return ("((%s).find(%s) != (%s).end() ? (%s).at(%s) : (%s))"
+            % (text, key, text, text, key, default))
+
+
 def _emit_builtin(expr: vibeir.Expr, ctx=None) -> str:
     """Map Python builtins / container methods to their C++ equivalents."""
     name = str(expr.value or "")
@@ -545,6 +718,8 @@ def _emit_builtin(expr: vibeir.Expr, ctx=None) -> str:
         return _emit_sum(expr, ctx)
     if name == "sorted":
         return _emit_sorted(expr, ctx)
+    if name in ("min", "max"):
+        return _emit_minmax(expr, ctx)
     if name in ("str", "repr", "ascii"):
         if not args:
             return 'std::string("")'
@@ -581,6 +756,8 @@ def _emit_builtin(expr: vibeir.Expr, ctx=None) -> str:
         if name == "count" and args:
             return "std::count(%s.begin(), %s.end(), %s)" % (
                 text, text, _emit_expr(args[0], ctx))
+        if name == "get":
+            return _emit_dict_get(target, args, ctx)
         return "%s.%s(%s)" % (text, name, rendered) if rendered else "%s.%s()" % (text, name)
     return "%s(%s)" % (name, rendered) if rendered else "%s()" % name
 

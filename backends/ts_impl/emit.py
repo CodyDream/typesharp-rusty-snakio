@@ -77,6 +77,9 @@ class _Emitter(ExprMixin, StmtMixin, DeclMixin):
         self.protocol_members_map: Dict[str, List[Dict[str, Any]]] = {}
         # Minimal inferred types used only to render print() arguments.
         self.print_types = None
+        # Names known to hold Python dicts, so ``.get`` / ``in`` can be
+        # translated with Python's own-key semantics.
+        self.dict_names = set()
 
     def add(self, indent: int, text: str) -> None:
         self.lines.append((" " * indent + text) if text else "")
@@ -126,6 +129,7 @@ def emit(module: Module) -> str:
             child.class_names = set(em.class_names)
             child.protocol_members_map = em.protocol_members_map
             child.print_types = em.print_types
+            child.dict_names = set(em.dict_names)
             child.stmts(fn.body or [], 0)
             if child.lines:
                 push(em.decorate(fn.comments, child.lines, 0))

@@ -190,6 +190,85 @@ CASES: Tuple[Case, ...] = (
         "\n"
         "print(build(10))\n",
     ),
+    Case(
+        "advanced bookstore",
+        '"""Advanced bookstore report: structural typing with many VibeIR features."""\n'
+        "\n"
+        "from typing import Protocol\n"
+        "from typing import runtime_checkable\n"
+        "\n"
+        "\n"
+        "@runtime_checkable\n"
+        "class Reportable(Protocol):\n"
+        '    """Anything with a count attribute and a summary() method."""\n'
+        "\n"
+        "    count: int\n"
+        "\n"
+        "    def summary(self) -> str: ...\n"
+        "\n"
+        "\n"
+        "class Book:\n"
+        '    """One catalogue title."""\n'
+        "\n"
+        "    def __init__(self, title: str, copies: int = 1) -> None:\n"
+        "        self.title = title\n"
+        "        self.count = copies\n"
+        "\n"
+        "    def summary(self) -> str:\n"
+        '        tag = "many" if self.count > 1 else "one"\n'
+        '        return f"{self.title}: {tag} ({self.count})"\n'
+        "\n"
+        "    def __str__(self) -> str:\n"
+        '        return f"Book({self.title})"\n'
+        "\n"
+        "\n"
+        "class Bundle:\n"
+        '    """A named pack of titles on one shelf."""\n'
+        "\n"
+        "    def __init__(self, name: str, shelf: str, copies: int = 1) -> None:\n"
+        "        self.name = name\n"
+        "        self.shelf = shelf\n"
+        "        self.count = copies\n"
+        "\n"
+        "    def summary(self) -> str:\n"
+        '        return f"{self.name}/{self.shelf}"\n'
+        "\n"
+        "    def __str__(self) -> str:\n"
+        '        return f"Bundle({self.name})"\n'
+        "\n"
+        "\n"
+        "def describe(item: Reportable) -> str:\n"
+        "    # Duck typing: only count and summary() are required.\n"
+        '    return f"{item.summary()} ({item.count})"\n'
+        "\n"
+        "\n"
+        "def grade(count: int) -> str:\n"
+        "    if count >= 3:\n"
+        '        return "high"\n'
+        "    elif count == 2:\n"
+        '        return "medium"\n'
+        "    else:\n"
+        '        return "low"\n'
+        "\n"
+        "\n"
+        "def main() -> None:\n"
+        '    catalogue = [Book("Dune"), Book("Neuromancer", 2)]\n'
+        '    titles = ["Dune", "Neuromancer"]  # list literal used as a lookup\n'
+        '    prices = {"Dune": 12, "Neuromancer": 10}  # dict literal lookup table\n'
+        "    counts = [item.count for item in catalogue if item.count > 0]\n"
+        "    ranked = sorted(catalogue, key=lambda item: item.count)\n"
+        "    total = sum(counts)\n"
+        '    bundle = Bundle("Favorites", "SciFi", 3)\n'
+        '    print(f"Report: {len(catalogue)} items, {total} copies")\n'
+        "    for item in ranked:\n"
+        '        print(f"{grade(item.count)}: {describe(item)} x{item.count * 2}")\n'
+        "    print(describe(bundle))\n"
+        '    print(f"range={min(counts[0], counts[1])}..{max(counts[0], counts[1])} titles={len(titles)}")\n'
+        "\n"
+        "\n"
+        'if __name__ == "__main__":\n'
+        "    main()\n",
+    ),
 )
 
 # A fast, representative subset used by tests/test_differential.py.
