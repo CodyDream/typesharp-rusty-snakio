@@ -290,22 +290,31 @@ class DeclMixin:
             for field in self._constructor_fields(decl.methods or []):
                 if field.split(":", 1)[0] not in declared:
                     lines.append(inner + field)
+        declared_methods = set()
         for method in decl.methods or []:
             if _is_decl_member(method):
                 continue  # handled with the other Member nodes below
+            name = _member_name(method)
+            declared_methods.add(name)
             if kind == "protocol" and _mget(method, "is_constructor", False):
                 continue  # constructors have no place in a TS interface
             lines.extend(self.function_lines(
                 method, indent + 4, method=(keyword == "class"),
                 signature_only=(keyword == "interface")))
-        for member in _iter_decl_members(decl):
-            if not _member_is_method(member):
-                continue
-            if _mget(member, "is_constructor", False):
-                continue
-            lines.extend(self.function_lines(
-                member, indent + 4, method=(keyword == "class"),
-                signature_only=(keyword == "interface")))
+        if keyword == "interface":
+            # On a concrete class, ``members`` only repeats the real methods;
+            # an interface, however, may carry signatures as Members alone.
+            for member in _iter_decl_members(decl):
+                if not _member_is_method(member):
+                    continue
+                name = _member_name(member)
+                if name in declared_methods:
+                    continue
+                declared_methods.add(name)
+                if _mget(member, "is_constructor", False):
+                    continue
+                lines.extend(self.function_lines(
+                    member, indent + 4, method=False, signature_only=True))
         lines.append(pad + "}")
         return lines
 

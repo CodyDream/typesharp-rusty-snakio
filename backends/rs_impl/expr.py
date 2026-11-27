@@ -136,6 +136,13 @@ def _protocol_member_names(td: vibeir.TypeDecl) -> set:
     return names
 
 
+def _protocol_has_attributes(td: vibeir.TypeDecl) -> bool:
+    """True when a protocol declares data attributes (not just methods)."""
+    return bool(td.fields or []) or any(
+        getattr(m, "is_method", True) is False for m in (td.methods or [])
+    )
+
+
 def _match_protocol(ctx: Any, vtype: Optional[vibeir.VType]) -> Optional[vibeir.TypeDecl]:
     """Find the declared protocol a duck type refers to (name, then member set)."""
     if not _is_duck(vtype):
@@ -757,6 +764,7 @@ def _promote_dynamic_params(ctx: Any, fn: vibeir.Function) -> None:
             declared = next(
                 (td for td in (c.types or {}).values()
                  if (td.kind or "class").lower() == "protocol"
+                 and _protocol_has_attributes(td)
                  and set(members) <= _protocol_member_names(td)),
                 None,
             )
@@ -885,6 +893,8 @@ def _synthesized_fields(td: vibeir.TypeDecl) -> List[vibeir.Param]:
             known.add(name)
 
     for method in td.methods or []:
+        if getattr(method, "is_method", True) is False:
+            continue
         receiver = method.receiver or "self"
         pmap = {
             p.name: p.vtype for p in (method.params or [])

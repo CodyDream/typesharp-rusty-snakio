@@ -293,7 +293,7 @@ def _methods(
         return []
     lines = ["", "%simpl %s {" % (ind, name)]
     for method in td.methods:
-        if method.is_stringify:
+        if getattr(method, "is_method", True) is False or method.is_stringify:
             continue
         visibility = (method.visibility or "").lower()
         static = "static" in visibility

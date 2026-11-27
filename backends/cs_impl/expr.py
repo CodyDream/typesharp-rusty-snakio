@@ -610,6 +610,8 @@ def _synthesized_fields(td: vibeir.TypeDecl) -> List[vibeir.Param]:
 
     # Refine list element types from ``self.items.append(x)`` calls.
     for method in td.methods or []:
+        if getattr(method, "is_method", True) is False:
+            continue
         receiver = method.receiver or "self"
         pmap = {
             p.name: p.vtype for p in (method.params or [])

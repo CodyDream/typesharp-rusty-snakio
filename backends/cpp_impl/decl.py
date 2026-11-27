@@ -395,22 +395,52 @@ def _emit_type(td: vibeir.TypeDecl, level: int = 0, ctx=None) -> List[str]:
 
     member_pad = inner + INDENT
 
+    def initializer(field, mapped: str) -> str:
+        """Native ``= value`` clause for a class-level field default."""
+        default = _m_get(field, "default", None)
+        if default is None:
+            return ""
+        child = with_ctx(type_ctx, level=level + 2, expected_type=mapped)
+        text = _emit_expr(default, child)
+        return " = " + text if text else ""
+
     declared = set()
     for f in td.fields or []:
-        vis = str(getattr(f, "visibility", None) or default_visibility)
+        if _is_decl_member(f) and _m_get(f, "is_method", False):
+            continue
+        fname = str(_m_get(f, "name", "") or "")
+        if not fname or fname in declared:
+            continue
+        vis = str(_m_get(f, "visibility", None) or default_visibility)
         ensure_visibility(vis)
-        if _is_duck(f.vtype):
+        vt = _m_get(f, "vtype", None)
+        mapped = _map_type(vt, default="") if vt is not None else ""
+        value = initializer(f, mapped)
+        if _is_duck(vt):
             # No nominal type exists for an inferred structural contract.
-            names = _member_names(getattr(f.vtype, "members", None) or [])
+            names = _member_names(_m_get(vt, "members", None) or [])
             note = " // duck field: " + ", ".join(names) if names else " // duck field"
-            lines.append("%sstd::any %s;%s" % (member_pad, f.name, note))
-        elif _is_dynamic(f.vtype):
-            lines.append("%sstd::any %s; // dynamic value (unconstrained)" % (
-                member_pad, f.name))
+            lines.append("%sstd::any %s%s;%s" % (member_pad, fname, value, note))
+        elif _is_dynamic(vt):
+            lines.append("%sstd::any %s%s; // dynamic value (unconstrained)" % (
+                member_pad, fname, value))
         else:
-            mapped = _map_type(f.vtype, default="") if f.vtype is not None else ""
-            lines.append("%s%s %s;" % (member_pad, mapped or "std::string", f.name))
-        declared.add(f.name)
+            lines.append("%s%s %s%s;" % (
+                member_pad, mapped or "std::string", fname, value))
+        declared.add(fname)
+    for member in _iter_decl_members(td):
+        if _m_get(member, "is_method", False):
+            continue
+        fname = str(_m_get(member, "name", "") or "")
+        if not fname or fname in declared:
+            continue
+        ensure_visibility(default_visibility)
+        vt = _m_get(member, "vtype", None)
+        mapped = _map_type(vt, default="") if vt is not None else ""
+        lines.append("%s%s %s%s;" % (
+            member_pad, mapped or "std::string", fname,
+            initializer(member, mapped)))
+        declared.add(fname)
     for name, mapped in member_types.items():
         if name in declared:
             continue
@@ -419,7 +449,9 @@ def _emit_type(td: vibeir.TypeDecl, level: int = 0, ctx=None) -> List[str]:
         declared.add(name)
 
     for method in td.methods or []:
-        vis = str(method.visibility or default_visibility)
+        if _is_decl_member(method):
+            continue  # structural metadata, not an emitted C++ method
+        vis = str(_m_get(method, "visibility", None) or default_visibility)
         ensure_visibility(vis)
         lines.extend(_emit_function(method, level + 2, type_ctx, td.name))
 

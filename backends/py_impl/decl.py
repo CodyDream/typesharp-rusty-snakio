@@ -215,8 +215,9 @@ class DeclMixin:
         """One-line ``def m(...) -> T: ...`` stub for a Protocol method."""
         pieces = []
         params = list(_ir_get(fn, "params", None) or [])
-        if (_is_decl_member(fn) and params
-                and _param_name(_member_name(params[0])) not in ("self", "cls")):
+        if _is_decl_member(fn) and (
+                not params
+                or _param_name(_member_name(params[0])) not in ("self", "cls")):
             # Member nodes omit the receiver; Function nodes keep it.
             params = [Param("self")] + params
         for p in params:
@@ -247,13 +248,20 @@ class DeclMixin:
                 lines.append(pad + "@runtime_checkable")
             lines.append(pad + "class %s(Protocol):" % name)
             body: List[str] = self.protocol_attribute_lines(decl, indent + 4)
+            seen_methods = set()
             for method in decl.methods or []:
                 if _is_decl_member(method):
                     continue  # handled together with other Member nodes
+                seen_methods.add(_member_name(method))
                 body.extend(self.protocol_method_lines(method, indent + 4))
             for member in _iter_decl_members(decl):
-                if _ir_get(member, "is_method", False):
-                    body.extend(self.protocol_method_lines(member, indent + 4))
+                if not _ir_get(member, "is_method", False):
+                    continue
+                name = _member_name(member)
+                if name in seen_methods:
+                    continue  # the same method is already a Function node
+                seen_methods.add(name)
+                body.extend(self.protocol_method_lines(member, indent + 4))
             if not body:
                 body.append(inner + "pass")
             lines.extend(body)
@@ -285,6 +293,8 @@ class DeclMixin:
                     declared.add(fname)
                     body.extend(self.field_lines(member, indent + 4))
                 for method in decl.methods or []:
+                    if _is_decl_member(method):
+                        continue  # structural metadata, not a Python method
                     body.extend(self.function_lines(method, indent + 4, in_class=True))
                 if not body:
                     body.append(inner + "pass")

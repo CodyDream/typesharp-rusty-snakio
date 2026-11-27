@@ -42,7 +42,8 @@ def _nested_import_paths(module: Module) -> List[str]:
         walk(f.body)
     for t in module.types or []:
         for m in t.methods or []:
-            walk(m.body)
+            # A protocol's ``methods`` may hold Member nodes (no body).
+            walk(getattr(m, "body", None) or [])
     return paths
 
 
@@ -69,13 +70,16 @@ def _needs_any(module: Module, protocols: Optional[tuple]) -> bool:
         return False
 
     def fn(f: Function) -> bool:
-        return (_type_needs_any(f.return_type, protocols)
-                or any(_type_needs_any(p.vtype, protocols) for p in f.params or [])
-                or stmts(f.body))
+        # ``Function`` nodes carry body/params; structural ``Member`` nodes
+        # mixed into ``methods`` only carry a signature.
+        return (_type_needs_any(_ir_get(f, "return_type", None), protocols)
+                or any(_type_needs_any(_ir_get(p, "vtype", None), protocols)
+                       for p in (_ir_get(f, "params", None) or []))
+                or stmts(_ir_get(f, "body", None) or []))
 
     return (any(fn(f) for f in module.functions or [])
             or any(fn(m) for t in module.types or [] for m in t.methods or [])
-            or any(_type_needs_any(f.vtype, protocols)
+            or any(_type_needs_any(_ir_get(f, "vtype", None), protocols)
                    for t in module.types or [] for f in t.fields or [])
             or any(_type_needs_any(_ir_get(m, "vtype", None), protocols)
                    for t in module.types or [] for m in _iter_decl_members(t)))

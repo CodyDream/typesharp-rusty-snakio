@@ -261,7 +261,7 @@ def _implemented_protocols(ctx: Any, td: vibeir.TypeDecl,
         if not (protocol.property_names <= field_names):
             continue
         compatible = True
-        for method in (protocol.td.methods or []):
+        for method in _protocol_methods(protocol.td):
             impl = methods[str(method.name)]
             if "static" in (impl.visibility or "").lower() or impl.is_constructor:
                 compatible = False
@@ -275,9 +275,8 @@ def _implemented_protocols(ctx: Any, td: vibeir.TypeDecl,
             if want is not None and (have is None or _canon(want) != _canon(have)):
                 compatible = False
                 break
-        for field in (protocol.td.fields or []):
-            want = field.vtype
-            have = field_types.get(str(field.name))
+        for name, want in protocol.property_types.items():
+            have = field_types.get(name)
             if want is not None and (have is None or _canon(want) != _canon(have)):
                 compatible = False
                 break
@@ -435,7 +434,11 @@ def _interface_decl(ctx: Any, td: vibeir.TypeDecl, level: int) -> List[str]:
         ind, _cs_name(td.name), _inline_suffix(comments),
     ))
     lines.append("%s{" % ind)
-    for method in td.methods or []:
+    for name, vtype in _protocol_attributes(td):
+        lines.append("%s    %s %s { get; set; }" % (
+            ind, _cs_type(vtype, ctx=_context(ctx)), _cs_name(name),
+        ))
+    for method in _protocol_methods(td):
         lines.extend(function(ctx, method, level + 1, declaration_only=True))
     lines.append("%s}" % ind)
     lines.extend(_after(comments, level))
@@ -468,12 +471,12 @@ def _protocol_decl(ctx: Any, td: vibeir.TypeDecl, level: int) -> List[str]:
         c.current_type = td
         c.fields = {str(f.name): f.vtype for f in (td.fields or [])}
     # Annotated attributes become interface properties (accessors, no bodies).
-    for field in td.fields or []:
+    for name, vtype in _protocol_attributes(td):
         lines.append("%s    %s %s { get; set; }" % (
-            ind, _cs_type(field.vtype, ctx=c), _cs_name(field.name),
+            ind, _cs_type(vtype, ctx=c), _cs_name(name),
         ))
     member_indent = _indent(level + 1)
-    for method in td.methods or []:
+    for method in _protocol_methods(td):
         rendered = function(ctx, method, level + 1,
                             declaration_only=True, in_type=True)
         # Interface members are public by definition; older C# compilers do
@@ -508,10 +511,38 @@ def _class_decl(
         ind, keyword, _cs_name(td.name), base_suffix, _inline_suffix(comments),
     ))
     lines.append("%s{" % ind)
+    # A C# field cannot implement an interface property: members required by
+    # an implemented protocol must be emitted as properties.  Other fields
+    # keep their original rendering, with a `Param.default` initializer when
+    # the frontend supplies one.
+    registry = {info.cs_name: info for info in _protocol_registry(ctx)}
+    property_types: dict = {}
+    for interface in interfaces:
+        info = registry.get(interface)
+        if info is not None:
+            property_types.update(info.property_types)
     for field in fields:
-        lines.append("%s    public %s %s;" % (
-            ind, _cs_type(field.vtype, ctx=_context(ctx)), _cs_name(field.name),
-        ))
+        spelling_type = _cs_type(field.vtype, ctx=_context(ctx))
+        name = _cs_name(field.name)
+        default = getattr(field, "default", None)
+        if str(field.name) in property_types:
+            # The implementing member's type must match the interface exactly,
+            # even when the concrete field was inferred more specifically.
+            declared = property_types[str(field.name)]
+            if declared is not None:
+                spelling_type = _cs_type(declared, ctx=_context(ctx))
+            initializer = (" = " + expr(ctx, default)) if default is not None else ""
+            lines.append("%s    public %s %s { get; set; }%s;" % (
+                ind, spelling_type, name, initializer,
+            ))
+        elif default is not None:
+            lines.append("%s    public %s %s = %s;" % (
+                ind, spelling_type, name, expr(ctx, default),
+            ))
+        else:
+            lines.append("%s    public %s %s;" % (
+                ind, spelling_type, name,
+            ))
 
     c = _context(ctx)
     saved_type = getattr(c, "current_type", None) if c else None
@@ -519,7 +550,7 @@ def _class_decl(
     if c is not None:
         c.current_type = td
         c.fields = {str(p.name): p.vtype for p in fields}
-    for method in td.methods or []:
+    for method in _protocol_methods(td):
         if fields:
             lines.append("")
         static = "static" in (method.visibility or "").lower()

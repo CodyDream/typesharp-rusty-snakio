@@ -24,6 +24,8 @@ from . import (
 )
 from .duck import (
     _duck_template_param,
+    _ensure_vtype,
+    _m_get,
     _members_from_type,
     _protocol_name,
     _requires_expr_inline,
@@ -136,6 +138,25 @@ def _expr_cpp_type(expr: Optional[vibeir.Expr],
     if kind == "field":
         if _is_receiver(expr.target, ctx):
             return (ctx.member_types or {}).get(str(expr.value), "") if ctx else ""
+        # ``f.speed`` on a duck-typed parameter: the required Member carries
+        # the attribute's type, which keeps stringification and container
+        # choices correct without inventing a nominal type for the duck.
+        if ctx is not None and ctx.function is not None and expr.target is not None:
+            owner = str(expr.target.value or "")
+            for param in (getattr(ctx.function, "params", None) or []):
+                if str(getattr(param, "name", "")) != owner:
+                    continue
+                vtype = getattr(param, "vtype", None)
+                if getattr(vtype, "kind", "nominal") != "duck":
+                    continue
+                for member in (getattr(vtype, "members", None) or []):
+                    if str(_m_get(member, "name", "")) != str(expr.value):
+                        continue
+                    if _m_get(member, "is_method", False):
+                        rt = _ensure_vtype(_m_get(member, "return_type", None))
+                        return _map_type(rt, default="") if rt is not None else ""
+                    at = _ensure_vtype(_m_get(member, "vtype", None))
+                    return _map_type(at, default="") if at is not None else ""
         return ""
     if kind == "fstring":
         return "std::string"

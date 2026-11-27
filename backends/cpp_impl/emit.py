@@ -104,6 +104,13 @@ _PY_STDLIB_ROOTS = frozenset({
 })
 
 
+def _field_value(obj, key, default=None):
+    """Read an IR attribute from a dataclass node or a mapping."""
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
 def _is_python_stdlib_import(path: str) -> bool:
     """Return True when *path* is rooted in a Python standard-library module.
 
@@ -179,7 +186,7 @@ def emit(module: vibeir.Module) -> str:
     uses_any = (
         any(vt.kind == "dynamic" for vt in vtypes)
         or any(
-            getattr(f.vtype, "kind", "nominal") == "duck"
+            getattr(_field_value(f, "vtype"), "kind", "nominal") == "duck"
             for td in module.types or [] for f in td.fields or []
         )
     )
@@ -191,7 +198,7 @@ def emit(module: vibeir.Module) -> str:
     has_print = any(_stmts_have_print(fn.body or []) for fn in module.functions or [])
     if not has_print:
         has_print = any(
-            _stmts_have_print(m.body or [])
+            _stmts_have_print(getattr(m, "body", None) or [])
             for td in module.types or []
             for m in td.methods or []
         )
@@ -217,11 +224,15 @@ def emit(module: vibeir.Module) -> str:
         remember_return(function_returns, fn.name, getattr(fn, "return_type", None))
     for td in module.types or []:
         for method in td.methods or []:
-            functions.setdefault(method.name, method.params)
-            if method.is_constructor:
-                functions.setdefault(td.name, method.params)
-            remember_return(method_returns, method.name,
-                            getattr(method, "return_type", None))
+            name = str(_field_value(method, "name", "") or "")
+            if not name:
+                continue
+            params = _field_value(method, "params", None) or []
+            functions.setdefault(name, params)
+            if _field_value(method, "is_constructor", False):
+                functions.setdefault(td.name, params)
+            remember_return(method_returns, name,
+                            _field_value(method, "return_type", None))
 
     root_ctx = EmitContext(
         functions=functions,

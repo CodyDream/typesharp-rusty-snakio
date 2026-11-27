@@ -250,8 +250,9 @@ def _duck_template_param(target: Any, ctx: Any) -> str:
 
 
 __all__ = [
-    "_decl_members", "_duck_template_param", "_ensure_vtype", "_is_duck",
-    "_is_dynamic", "_member_names", "_member_reqs", "_members_from_type",
+    "_decl_members", "_duck_template_param", "_ensure_vtype", "_is_decl_member",
+    "_is_duck", "_is_dynamic", "_iter_decl_members", "_m_get",
+    "_member_names", "_member_reqs", "_members_from_type",
     "_protocol_name", "_requires_expr_inline", "_requires_lines",
     "_template_param_name",
 ]
