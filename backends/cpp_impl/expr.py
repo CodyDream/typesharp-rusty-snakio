@@ -1,0 +1,634 @@
+"""Expression emitters for the C++ backend.
+
+Expressions are dispatched through :data:`EXPR_HANDLERS`, a dict keyed by
+``Expr.kind``.  Adding a new kind means adding one handler here; unknown kinds
+are routed to :func:`_fallback` and can never raise a ``KeyError``.
+
+Every handler takes ``(expr, ctx)`` where *ctx* is an :class:`EmitContext`
+carrying the enclosing method's receiver, types and indentation.  The second
+argument always has a default so older single-argument call sites keep working.
+"""
+from __future__ import annotations
+
+from typing import Dict, Iterator, List, Optional
+
+from . import (
+    EmitContext,
+    INDENT,
+    vibeir,
+    _NEW_ALIASES,
+    _map_type,
+    _op,
+    _quote,
+    with_ctx,
+)
+from .duck import (
+    _duck_template_param,
+    _members_from_type,
+    _protocol_name,
+    _requires_expr_inline,
+)
+
+
+# ---------------------------------------------------------------------------
+# Generic IR walking (used for include detection and print recognition)
+# ---------------------------------------------------------------------------
+
+def _iter_exprs(obj) -> Iterator[vibeir.Expr]:
+    """Yield every :class:`Expr` nested inside *obj* (including ``data``)."""
+    if isinstance(obj, vibeir.Expr):
+        yield obj
+        for child in (obj.left, obj.right, obj.target, obj.cond):
+            if child is not None:
+                yield from _iter_exprs(child)
+        for arg in obj.args or []:
+            yield from _iter_exprs(arg)
+        for value in (obj.data or {}).values():
+            yield from _iter_exprs(value)
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _iter_exprs(value)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_exprs(item)
+
+
+# ---------------------------------------------------------------------------
+# Recognising print() calls
+# ---------------------------------------------------------------------------
+
+def _is_print(expr: Optional[vibeir.Expr]) -> bool:
+    return bool(
+        expr
+        and expr.kind == "call"
+        and expr.target is not None
+        and expr.target.kind == "ident"
+        and expr.target.value == "print"
+    )
+
+
+def _print_expr(expr: vibeir.Expr, ctx: Optional[EmitContext] = None) -> str:
+    """Render ``call(ident('print'), args)`` as a cout insertion chain."""
+    parts = ["std::cout"]
+    for arg in expr.args or []:
+        parts.append(_emit_expr(arg, ctx))
+    parts.append("std::endl")
+    return " << ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Small context / type helpers
+# ---------------------------------------------------------------------------
+
+def _is_receiver(expr: Optional[vibeir.Expr], ctx: Optional[EmitContext]) -> bool:
+    """True when *expr* is the implicit receiver (``self``/``cls``) identifier."""
+    return bool(
+        ctx
+        and ctx.receiver
+        and expr is not None
+        and expr.kind == "ident"
+        and str(expr.value) == ctx.receiver
+    )
+
+
+def _renamed(name, ctx: Optional[EmitContext]) -> str:
+    text = str(name or "")
+    if not ctx:
+        return text
+    return (ctx.renames or {}).get(text, text)
+
+
+def _elem_type(text: str) -> str:
+    """Return ``T`` for a ``std::vector<T>`` spelling (empty when not one)."""
+    value = (text or "").strip()
+    prefix = "std::vector<"
+    if value.startswith(prefix) and value.endswith(">"):
+        return value[len(prefix):-1].strip()
+    return ""
+
+
+def _literal_cpp_type(value) -> str:
+    # bool must be checked before int (bool is a subclass of int in Python).
+    match value:
+        case bool():
+            return "bool"
+        case str():
+            return "std::string"
+        case int():
+            return "int"
+        case float():
+            return "double"
+        case _:
+            return ""
+
+
+def _expr_cpp_type(expr: Optional[vibeir.Expr],
+                   ctx: Optional[EmitContext] = None) -> str:
+    """Best-effort C++ type of an expression, used to choose stringification."""
+    if not isinstance(expr, vibeir.Expr):
+        return ""
+    kind = expr.kind
+    if kind == "literal":
+        return _literal_cpp_type(expr.value)
+    if kind == "ident":
+        name = _renamed(expr.value, ctx)
+        return (ctx.types or {}).get(name, "") if ctx else ""
+    if kind == "field":
+        if _is_receiver(expr.target, ctx):
+            return (ctx.member_types or {}).get(str(expr.value), "") if ctx else ""
+        return ""
+    if kind == "fstring":
+        return "std::string"
+    if kind == "builtin":
+        name = str(expr.value or "")
+        if name in ("str", "repr", "ascii", "format"):
+            return "std::string"
+        if name in ("len", "int", "bool"):
+            return "int"
+        if name == "float":
+            return "double"
+        if name == "sum":
+            return "int"
+        if name == "sorted" and (expr.args or []):
+            return _expr_cpp_type(expr.args[0], ctx)
+    if kind == "conditional":
+        return _expr_cpp_type(expr.data.get("then"), ctx)
+    if kind == "comprehension":
+        if expr.data.get("generator"):
+            return "int"
+        return "std::vector<%s>" % _comprehension_elem_type(expr, ctx)
+    if kind == "new":
+        value = str(expr.value or "")
+        if value == "list":
+            return "std::vector<%s>" % _vector_elem_type(ctx, expr, expr.args or [])
+        return _NEW_ALIASES.get(value.lower(), value)
+    if kind == "binary":
+        if expr.op == ":":
+            return ""  # dict entry, not a typed expression
+        return _expr_cpp_type(expr.left, ctx)
+    return ""
+
+
+def _expr_is_string(expr: Optional[vibeir.Expr], ctx: Optional[EmitContext]) -> bool:
+    return _expr_cpp_type(expr, ctx) == "std::string"
+
+
+def _expr_is_numeric(expr: Optional[vibeir.Expr], ctx: Optional[EmitContext]) -> bool:
+    return _expr_cpp_type(expr, ctx) in (
+        "int", "double", "float", "bool", "long", "short", "unsigned int",
+    )
+
+
+def _stringify_expr(expr: Optional[vibeir.Expr],
+                    ctx: Optional[EmitContext] = None) -> str:
+    """Render one f-string piece as a C++ string-concatenable fragment."""
+    if expr is None:
+        return 'std::string("")'
+    if expr.kind == "literal" and isinstance(expr.value, str):
+        return _quote(expr.value)
+    kind_type = _expr_cpp_type(expr, ctx)
+    text = _emit_expr(expr, ctx)
+    if kind_type == "std::string":
+        return "std::string(%s)" % text
+    if _expr_is_numeric(expr, ctx):
+        return "std::to_string(%s)" % text
+    if kind_type and ctx and kind_type in (ctx.class_names or set()):
+        return "%s.to_string()" % text
+    return text
+
+
+def _vector_elem_type(ctx: Optional[EmitContext], expr: vibeir.Expr,
+                      args: List[vibeir.Expr]) -> str:
+    """Pick an element type for a ``new list`` / list comprehension."""
+    expected = ctx.expected_type if ctx else ""
+    elem = _elem_type(expected)
+    if elem:
+        return elem
+    for arg in args or []:
+        item = _expr_cpp_type(arg, ctx)
+        if item and item != "auto":
+            return item
+    return "std::string"
+
+
+def _comprehension_elem_type(expr: vibeir.Expr,
+                             ctx: Optional[EmitContext] = None) -> str:
+    """Element type used for a list comprehension's ``std::vector<T>``."""
+    data = expr.data or {}
+    fn = ctx.function if ctx else None
+    if fn is not None and fn.return_type is not None:
+        elem = _elem_type(_map_type(fn.return_type))
+        if elem:
+            return elem
+    elem = _elem_type(_expr_cpp_type(data.get("iter"), ctx))
+    if elem:
+        return elem
+    elem = _expr_cpp_type(data.get("elt"), ctx)
+    return elem or "auto"
+
+
+# ---------------------------------------------------------------------------
+# Per-kind handlers.  Each takes an Expr and returns the emitted source text.
+# ---------------------------------------------------------------------------
+
+def _emit_literal(expr: vibeir.Expr, ctx=None) -> str:
+    value = expr.value
+    match value:
+        case bool():
+            return "true" if value else "false"
+        case None:
+            return "nullptr"
+        case str():
+            return _quote(value)
+        case float():
+            return repr(value)
+        case int():
+            return str(value)
+        case _:
+            return str(value)
+
+
+def _emit_ident(expr: vibeir.Expr, ctx=None) -> str:
+    name = str(expr.value or "")
+    if _is_receiver(expr, ctx):
+        return "this"
+    return _renamed(name, ctx)
+
+
+def _emit_binary(expr: vibeir.Expr, ctx=None) -> str:
+    left = _emit_expr(expr.left, ctx)
+    right = _emit_expr(expr.right, ctx)
+    return "%s %s %s" % (left, _op(expr.op), right)
+
+
+def _emit_unary(expr: vibeir.Expr, ctx=None) -> str:
+    op = _op(expr.op)
+    right = _emit_expr(expr.right, ctx)
+    # Python's ``not container`` means "is empty" in C++.
+    if op == "!" and _expr_cpp_type(expr.right, ctx).startswith((
+            "std::vector<", "std::map<", "std::string")):
+        return "(%s).empty()" % right
+    # Prefix operators cover the supported subset (!, -, +, ~, ++, --).
+    return op + right
+
+
+def _call_arg_text(expr: vibeir.Expr, ctx=None) -> str:
+    """Render call arguments, mapping keyword values positionally.
+
+    C++ has no named arguments.  When the callee's parameters are known (from
+    a function/constructor collected into ``ctx.functions``), keyword values
+    are placed at the matching parameter position.  Anything left over is
+    emitted positionally with a short block-comment recording the names.  A
+    Python ``name=`` spelling is never emitted.
+    """
+    positional = list(expr.args or [])
+    kwargs = dict(expr.data.get("kwargs") or {})
+    stars = list(expr.data.get("star_kwargs") or [])
+    ordered = list(positional)
+
+    params = []
+    target = expr.target
+    if target is not None:
+        if target.kind == "ident":
+            params = list((ctx.functions or {}).get(str(target.value), []) if ctx else [])
+        elif target.kind == "field":
+            params = list((ctx.functions or {}).get(str(target.value), []) if ctx else [])
+    if params:
+        names = [str(p.name).lstrip("*") for p in params
+                 if str(p.name) not in ("self", "cls")]
+        for name in names:
+            if name in kwargs and len(ordered) < len(names):
+                ordered.append(kwargs.pop(name))
+
+    ordered.extend(kwargs.values())
+    parts = [_emit_expr(arg, ctx) for arg in ordered]
+    parts.extend(_emit_expr(star, ctx) for star in stars)
+
+    notes = []
+    if kwargs:
+        notes.append("kwargs: " + ", ".join(str(k) for k in kwargs))
+    if stars:
+        notes.append("star_kwargs")
+    if notes:
+        parts.append("/* " + "; ".join(notes) + " */")
+    return ", ".join(parts)
+
+
+def _emit_call(expr: vibeir.Expr, ctx=None) -> str:
+    if _is_print(expr):
+        return _print_expr(expr, ctx)
+    target = _emit_expr(expr.target, ctx)
+    return "%s(%s)" % (target, _call_arg_text(expr, ctx))
+
+
+def _emit_field(expr: vibeir.Expr, ctx=None) -> str:
+    name = str(expr.value or "")
+    if _is_receiver(expr.target, ctx):
+        return "this->%s" % name
+    return "%s.%s" % (_emit_expr(expr.target, ctx), name)
+
+
+def _emit_index(expr: vibeir.Expr, ctx=None) -> str:
+    idx = _emit_expr(expr.args[0], ctx) if expr.args else ""
+    return "%s[%s]" % (_emit_expr(expr.target, ctx), idx)
+
+
+def _emit_new(expr: vibeir.Expr, ctx=None) -> str:
+    type_name = str(expr.value or "")
+    args = expr.args or []
+    rendered_args = ", ".join(_emit_expr(a, ctx) for a in args)
+    if type_name == "list":
+        elem = _vector_elem_type(ctx, expr, args)
+        if not args:
+            return "std::vector<%s>{}" % elem
+        return "std::vector<%s>{%s}" % (elem, rendered_args)
+    type_name = _NEW_ALIASES.get(type_name.lower(), type_name)
+    return "%s(%s)" % (type_name, rendered_args)
+
+
+def _emit_cast(expr: vibeir.Expr, ctx=None) -> str:
+    target = _map_type(expr.vtype)
+    return "static_cast<%s>(%s)" % (target, _emit_expr(expr.right, ctx))
+
+
+def _emit_raw(expr: vibeir.Expr, ctx=None) -> str:
+    return expr.raw or ""
+
+
+# ---------------------------------------------------------------------------
+# Structured high-level expressions (Phase 1 contract)
+# ---------------------------------------------------------------------------
+
+def _emit_fstring(expr: vibeir.Expr, ctx=None) -> str:
+    """Render an f-string as readable ``std::string`` concatenation."""
+    pieces: List[str] = []
+    for part in expr.data.get("parts") or []:
+        try:
+            marker, value = part[0], part[1]
+        except (TypeError, IndexError, KeyError):
+            continue
+        if marker == "text":
+            pieces.append("std::string(%s)" % _quote(str(value)))
+        else:
+            pieces.append(_stringify_expr(value, ctx))
+    if not pieces:
+        return 'std::string("")'
+    return " + ".join(pieces)
+
+
+def _emit_conditional(expr: vibeir.Expr, ctx=None) -> str:
+    then = _emit_expr(expr.data.get("then"), ctx)
+    other = _emit_expr(expr.data.get("else"), ctx)
+    return "(%s) ? (%s) : (%s)" % (_emit_expr(expr.cond, ctx), then, other)
+
+
+def _emit_lambda(expr: vibeir.Expr, ctx=None) -> str:
+    params = [str(p).lstrip("*") for p in (expr.data.get("params") or [])]
+    body = _emit_expr(expr.data.get("body"), ctx)
+    args = ", ".join("auto %s" % name for name in params)
+    return "[](%s) { return %s; }" % (args, body)
+
+
+def _emit_comprehension(expr: vibeir.Expr, ctx=None) -> str:
+    """Emit an immediately-invoked lambda with a readable for loop.
+
+    A list comprehension builds a ``std::vector<T>``; a generator expression
+    (as passed to ``sum``) accumulates into an ``int`` instead.
+    """
+    data = expr.data or {}
+    var = _renamed(data.get("var") or "__item", ctx)
+    source = _emit_expr(data.get("iter"), ctx)
+    element = _emit_expr(data.get("elt"), ctx)
+    condition = data.get("filter")
+    base = ctx.level if ctx else 0
+    i1 = INDENT * (base + 1)
+    i2 = INDENT * (base + 2)
+    i3 = INDENT * (base + 3)
+
+    lines = ["([](auto&& __range) {"]
+    if data.get("generator"):
+        lines.append("%sint __total = 0;" % i1)
+        lines.append("%sfor (auto %s : __range) {" % (i1, var))
+        if condition is not None:
+            lines.append("%sif (%s) {" % (i2, _emit_expr(condition, ctx)))
+            lines.append("%s__total += %s;" % (i3, element))
+            lines.append("%s}" % i2)
+        else:
+            lines.append("%s__total += %s;" % (i2, element))
+        lines.append("%s}" % i1)
+        lines.append("%sreturn __total;" % i1)
+    else:
+        elem_type = _comprehension_elem_type(expr, ctx)
+        if elem_type == "auto":
+            elem_type = "std::string"
+        lines.append("%sstd::vector<%s> __result;" % (i1, elem_type))
+        lines.append("%sfor (auto %s : __range) {" % (i1, var))
+        if condition is not None:
+            lines.append("%sif (%s) {" % (i2, _emit_expr(condition, ctx)))
+            lines.append("%s__result.push_back(%s);" % (i3, element))
+            lines.append("%s}" % i2)
+        else:
+            lines.append("%s__result.push_back(%s);" % (i2, element))
+        lines.append("%s}" % i1)
+        lines.append("%sreturn __result;" % i1)
+    lines.append("%s})(%s)" % (INDENT * base, source))
+    return "\n".join(lines)
+
+
+def _emit_sum(expr: vibeir.Expr, ctx=None) -> str:
+    args = expr.args or []
+    if len(args) == 1 and args[0].kind == "comprehension":
+        return _emit_comprehension(args[0], ctx)
+    if not args:
+        return "0"
+    source = _emit_expr(args[0], ctx)
+    return "std::accumulate((%s).begin(), (%s).end(), 0)" % (source, source)
+
+
+def _emit_sorted(expr: vibeir.Expr, ctx=None) -> str:
+    """Copy the container and sort it, using the ``key`` lambda if present."""
+    args = expr.args or []
+    if not args:
+        return "std::vector<int>{}"
+    source_expr = args[0]
+    source = _emit_expr(source_expr, ctx)
+    kwargs = expr.data.get("kwargs") or {}
+    key = kwargs.get("key")
+    vec_type = _expr_cpp_type(source_expr, ctx) or "std::vector<std::string>"
+    elem_type = _elem_type(vec_type) or "std::string"
+
+    comparator = ""
+    if key is not None and key.kind == "lambda":
+        params = [str(p).lstrip("*") for p in (key.data.get("params") or [])]
+        param = params[0] if params else "__x"
+        body = key.data.get("body")
+        left_ctx = with_ctx(ctx, renames={param: "__a"})
+        right_ctx = with_ctx(ctx, renames={param: "__b"})
+        left = _emit_expr(body, left_ctx)
+        right = _emit_expr(body, right_ctx)
+        comparator = (
+            "[](const %s& __a, const %s& __b) { return %s < %s; }"
+            % (elem_type, elem_type, left, right)
+        )
+
+    base = ctx.level if ctx else 0
+    i1 = INDENT * (base + 1)
+    lines = ["([](%s __source) {" % vec_type]
+    lines.append("%s%s result = __source;" % (i1, vec_type))
+    if comparator:
+        lines.append("%sstd::sort(result.begin(), result.end(), %s);" % (i1, comparator))
+    else:
+        lines.append("%sstd::sort(result.begin(), result.end());" % (i1))
+    lines.append("%sreturn result;" % i1)
+    lines.append("%s})(%s)" % (INDENT * base, source))
+    return "\n".join(lines)
+
+
+def _emit_builtin(expr: vibeir.Expr, ctx=None) -> str:
+    """Map Python builtins / container methods to their C++ equivalents."""
+    name = str(expr.value or "")
+    args = expr.args or []
+    target = expr.target
+
+    if name == "len":
+        source = args[0] if args else target
+        return "(%s).size()" % _emit_expr(source, ctx)
+    if name == "sum":
+        return _emit_sum(expr, ctx)
+    if name == "sorted":
+        return _emit_sorted(expr, ctx)
+    if name in ("str", "repr", "ascii"):
+        if not args:
+            return 'std::string("")'
+        if name == "str":
+            value = args[0]
+            if _expr_is_numeric(value, ctx):
+                return "std::to_string(%s)" % _emit_expr(value, ctx)
+            return "std::string(%s)" % _emit_expr(value, ctx)
+        return _stringify_expr(args[0], ctx)
+    if name == "int":
+        return "static_cast<int>(%s)" % (_emit_expr(args[0], ctx) if args else "0")
+    if name == "float":
+        return "static_cast<double>(%s)" % (_emit_expr(args[0], ctx) if args else "0.0")
+    if name == "bool":
+        return "static_cast<bool>(%s)" % (_emit_expr(args[0], ctx) if args else "false")
+
+    rendered = _call_arg_text(expr, ctx)
+    if target is not None:
+        text = _emit_expr(target, ctx)
+        if name == "append" and args:
+            return "%s.push_back(%s)" % (text, _emit_expr(args[0], ctx))
+        if name == "extend" and args:
+            item = _emit_expr(args[0], ctx)
+            return "%s.insert(%s.end(), (%s).begin(), (%s).end())" % (
+                text, text, item, item)
+        if name == "clear":
+            return "%s.clear()" % text
+        if name == "pop":
+            return "%s.pop_back()" % text
+        if name == "sort":
+            return "std::sort(%s.begin(), %s.end())" % (text, text)
+        if name == "reverse":
+            return "std::reverse(%s.begin(), %s.end())" % (text, text)
+        if name == "count" and args:
+            return "std::count(%s.begin(), %s.end(), %s)" % (
+                text, text, _emit_expr(args[0], ctx))
+        return "%s.%s(%s)" % (text, name, rendered) if rendered else "%s.%s()" % (text, name)
+    return "%s(%s)" % (name, rendered) if rendered else "%s()" % name
+
+
+def _emit_typecheck(expr: vibeir.Expr, ctx=None) -> str:
+    """Render a structural test as a C++20 requires/concept expression.
+
+    Only a bare identifier bound to a duck-typed template parameter can be
+    checked with ``requires(T t)``.  Every other target gets either a concept
+    check over ``decltype(...)`` or an explicit "unavailable" comment; Python
+    builtin spellings are never emitted.
+    """
+    op = str(expr.value or "").strip().lower()
+    target = expr.target
+    target_text = _emit_expr(target, ctx)
+    data = expr.data or {}
+    template_param = _duck_template_param(target, ctx)
+
+    if op == "hasattr":
+        name = str(data.get("name", "") or "")
+        if template_param and name:
+            return "requires(%s t) { t.%s; }" % (template_param, name)
+        return "false /* duck check unavailable: hasattr(%s) */" % (name or "member")
+
+    if op == "isinstance":
+        payload = data.get("type")
+        protocol = _protocol_name(payload)
+        known = (getattr(ctx, "protocol_names", None) or set()) if ctx else set()
+        members = _members_from_type(payload)
+        if protocol and (not known or protocol in known or not members):
+            return "%s<decltype(%s)>" % (protocol, target_text)
+        if members:
+            type_expr = template_param or "decltype(%s)" % target_text
+            return _requires_expr_inline(members, type_expr)
+        return "false /* duck check unavailable: isinstance(%s) */" % (
+            protocol or "type")
+
+    if op == "duck":
+        members = list(data.get("members") or [])
+        if not members:
+            return "true /* duck check: no members required */"
+        type_expr = template_param or "decltype(%s)" % target_text
+        return _requires_expr_inline(members, type_expr)
+
+    return "false /* unsupported typecheck: %s */" % op
+
+
+def _fallback(expr: vibeir.Expr, ctx=None) -> str:
+    """Handle an unknown expression kind without ever raising.
+
+    Prefer the node's raw snippet, then any value it carries, and finally emit
+    a comment so the construct is visible instead of silently disappearing.
+    """
+    snippet = expr.raw or str(expr.value or "")
+    return snippet or "/* unsupported expression: %s */" % expr.kind
+
+
+#: Registry of expression handlers, keyed by ``Expr.kind``.
+EXPR_HANDLERS: Dict[str, object] = {
+    "literal": _emit_literal,
+    "ident": _emit_ident,
+    "binary": _emit_binary,
+    "unary": _emit_unary,
+    "call": _emit_call,
+    "field": _emit_field,
+    "index": _emit_index,
+    "new": _emit_new,
+    "cast": _emit_cast,
+    "raw": _emit_raw,
+    "fstring": _emit_fstring,
+    "conditional": _emit_conditional,
+    "comprehension": _emit_comprehension,
+    "lambda": _emit_lambda,
+    "builtin": _emit_builtin,
+    "typecheck": _emit_typecheck,
+}
+
+
+def _emit_expr(expr: Optional[vibeir.Expr],
+               ctx: Optional[EmitContext] = None) -> str:
+    """Emit one expression, dispatching through :data:`EXPR_HANDLERS`."""
+    if expr is None:
+        return ""
+    handler = EXPR_HANDLERS.get(expr.kind, _fallback)
+    return handler(expr, ctx)  # type: ignore[operator]
+
+
+# ---------------------------------------------------------------------------
+# Print detection (used for <iostream> injection at module level)
+# ---------------------------------------------------------------------------
+
+def _expr_has_print(expr: Optional[vibeir.Expr]) -> bool:
+    return any(_is_print(node) for node in _iter_exprs(expr))
+
+
+__all__ = [
+    "EXPR_HANDLERS", "_emit_expr", "_expr_has_print", "_is_print",
+    "_iter_exprs", "_expr_cpp_type", "_elem_type", "_is_receiver",
+]
