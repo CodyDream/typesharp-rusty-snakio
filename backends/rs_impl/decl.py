@@ -10,13 +10,19 @@ from .expr import (
     _after,
     _before,
     _canon,
+    _comment_lines,
     _context,
     _default_init,
     _duck_plan,
+    _escape_text,
     _field_init,
     _field_target_name,
+    _format_parts,
+    _impl_return_vtype,
     _indent,
+    _infer_expr_vtype,
     _infer_return_vtype,
+    _infer_vtype,
     _inline_suffix,
     _iter_stmts,
     _needs_mut_self,
@@ -68,6 +74,10 @@ def function(
     if (fn.return_type is None and not declaration_only
             and not is_entry and not is_ctor):
         return_vtype = _infer_return_vtype(ctx, fn)
+    if declaration_only and return_vtype is None:
+        # Trait/protocol stubs have no body to infer from; their concrete
+        # implementations are the next best source of return-type information.
+        return_vtype = _impl_return_vtype(ctx, fn.name)
 
     if is_entry:
         emitted_name = "main"
@@ -165,6 +175,95 @@ def _constructor_init(ctx: Any, td: Optional[vibeir.TypeDecl],
     return "Self { %s }" % ", ".join(pieces)
 
 
+def _concat_operands(ctx: Any, node: Optional[vibeir.Expr]) -> Optional[List[vibeir.Expr]]:
+    """Split a Python string-concatenation chain into its operands."""
+    if node is None:
+        return None
+    if node.kind == "binary" and node.op == "+":
+        left = _concat_operands(ctx, node.left)
+        right = _concat_operands(ctx, node.right)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    vtype = _infer_vtype(ctx, node) or _infer_expr_vtype(ctx, node)
+    return [node] if _canon(vtype) == "str" else None
+
+
+def _display_write(ctx: Any, node: Optional[vibeir.Expr]) -> str:
+    """Render a Python string expression as one ``write!(f, ...)`` call.
+
+    Literal pieces become format-string text and computed pieces become format
+    arguments.  This keeps the generated ``Display`` impl a single, valid
+    write instead of formatting a value twice (``write!(f, "{}", format!(...))``).
+    """
+    if node is None:
+        return 'write!(f, "")'
+    if node.kind == "fstring":
+        fmt, values = _format_parts(ctx, node)
+        if values:
+            return "write!(f, %s, %s)" % (fmt, ", ".join(values))
+        return "write!(f, %s)" % fmt
+    operands = _concat_operands(ctx, node)
+    if operands is not None:
+        chunks = ['"']
+        args: List[str] = []
+        for operand in operands:
+            if operand.kind == "literal" and isinstance(operand.value, str):
+                chunks.append(_escape_text(operand.value, interpolation=True))
+            else:
+                chunks.append("{}")
+                args.append(expr(ctx, operand))
+        chunks.append('"')
+        fmt = "".join(chunks)
+        if args:
+            return "write!(f, %s, %s)" % (fmt, ", ".join(args))
+        return "write!(f, %s)" % fmt
+    return 'write!(f, "{}", %s)' % expr(ctx, node)
+
+
+def _display_stmts(ctx: Any, stmts: Optional[List[vibeir.Stmt]],
+                   level: int) -> List[str]:
+    """Emit a ``__str__`` body, turning value returns into ``write!`` calls."""
+    out: List[str] = []
+    ind = _indent(level)
+    for stmt in stmts or []:
+        if stmt.kind == "comment":
+            for comment in (stmt.comments or []):
+                out.extend(ind + line for line in _comment_lines(comment))
+            continue
+        if stmt.kind == "return":
+            out.append(ind + (_display_write(ctx, stmt.expr) + ";"
+                              if stmt.expr is not None else "return;"))
+            continue
+        if stmt.kind == "if":
+            out.append("%sif %s {" % (ind, expr(ctx, stmt.cond) if stmt.cond else "true"))
+            out.extend(_display_stmts(ctx, stmt.body, level + 1))
+            if stmt.orelse:
+                out.append("%s} else {" % ind)
+                out.extend(_display_stmts(ctx, stmt.orelse, level + 1))
+            out.append("%s}" % ind)
+            continue
+        if stmt.kind == "for":
+            out.append("%sfor %s in %s {" % (
+                ind, _rust_name(stmt.name), expr(ctx, stmt.expr),
+            ))
+            out.extend(_display_stmts(ctx, stmt.body, level + 1))
+            out.append("%s}" % ind)
+            continue
+        if stmt.kind == "while":
+            out.append("%swhile %s {" % (ind, expr(ctx, stmt.cond)))
+            out.extend(_display_stmts(ctx, stmt.body, level + 1))
+            out.append("%s}" % ind)
+            continue
+        if stmt.kind == "block":
+            out.append("%s{" % ind)
+            out.extend(_display_stmts(ctx, stmt.body, level + 1))
+            out.append("%s}" % ind)
+            continue
+        out.extend(block(ctx, [stmt], level))
+    return out
+
+
 def _display_impl(ctx: Any, method: vibeir.Function, td: vibeir.TypeDecl,
                   level: int) -> List[str]:
     """Implement ``std::fmt::Display`` for a Python ``__str__`` method."""
@@ -185,18 +284,10 @@ def _display_impl(ctx: Any, method: vibeir.Function, td: vibeir.TypeDecl,
             if str(param.name) not in ("self", "cls"):
                 c.vars[str(param.name)] = param.vtype
 
-    wrote = False
-    for line in block(ctx, method.body, level + 2):
-        stripped = line.strip()
-        if stripped.startswith("return ") and stripped.endswith(";"):
-            indent = line[:len(line) - len(line.lstrip())]
-            value = stripped[len("return "):-1]
-            lines.append('%swrite!(f, "{}", %s);' % (indent, value))
-            wrote = True
-        else:
-            lines.append(line)
-    if not wrote:
-        lines.append("%s        Ok(())" % ind)
+    lines.extend(_display_stmts(ctx, method.body, level + 2))
+    # ``write!`` itself returns fmt::Result; an explicit Ok(()) makes the
+    # function valid for bodies with multiple (or no) returns.
+    lines.append("%s        Ok(())" % ind)
 
     if c is not None:
         c.current_fn = saved_fn
@@ -356,7 +447,7 @@ def _protocol_impls(ctx: Any, td: vibeir.TypeDecl) -> List[str]:
                 "%s: %s" % (_rust_name(p.name), _rust_type(p.vtype))
                 for p in params
             )
-            ret = method.return_type
+            ret = method.return_type or _impl_return_vtype(ctx, name)
             ret_text = (
                 _rust_type(ret) if ret is not None and _canon(ret) != "void"
                 else "()"

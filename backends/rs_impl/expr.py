@@ -184,6 +184,30 @@ def _attribute_member_type(ctx: Any, member: vibeir.Member) -> Optional[vibeir.V
     return vtype
 
 
+def _impl_return_vtype(ctx: Any, name: Any) -> Optional[vibeir.VType]:
+    """Infer a stub's return type from concrete methods/functions with that name.
+
+    A structural member inferred from ``obj.method()`` often carries no
+    ``return_type`` even though every implementation is annotated.  Rust traits
+    must state their return type, so consult the signatures present in the
+    module before falling back to ``()``.
+    """
+    c = _context(ctx)
+    if c is None:
+        return None
+    key = str(name or "")
+    for td in (getattr(c, "types", {}) or {}).values():
+        for method in (td.methods or []):
+            if (str(method.name) == key and method.return_type is not None
+                    and _canon(method.return_type) != "void"):
+                return method.return_type
+    for registry in ("functions", "methods"):
+        fn = (getattr(c, registry, {}) or {}).get(key)
+        if fn is not None and fn.return_type is not None and _canon(fn.return_type) != "void":
+            return fn.return_type
+    return None
+
+
 def _inline_member_signature(member: vibeir.Member, ctx: Any = None) -> str:
     """Render one trait method signature; attributes become accessor methods."""
     name = _rust_name(member.name)
@@ -194,7 +218,7 @@ def _inline_member_signature(member: vibeir.Member, ctx: Any = None) -> str:
     for param in (member.params or []):
         hint = _rust_type(param.vtype) if param.vtype is not None else "Box<dyn std::any::Any>"
         params.append("%s: %s" % (_rust_name(param.name), hint))
-    ret = member.return_type
+    ret = member.return_type or _impl_return_vtype(ctx, member.name)
     tail = " -> %s" % _rust_type(ret) if ret is not None and _canon(ret) != "void" else " -> ()"
     receiver = ", ".join(params)
     return "fn %s(&self%s)%s;" % (name, (", " + receiver) if receiver else "", tail)
@@ -218,6 +242,10 @@ def _duck_plan(ctx: Any, fn: vibeir.Function) -> dict:
     if sigs is None:
         sigs = {}
         c._duck_trait_sigs = sigs
+    trait_members: dict = getattr(c, "_duck_trait_members", None)
+    if trait_members is None:
+        trait_members = {}
+        c._duck_trait_members = trait_members
     used = {_rust_name(td.name) for td in (getattr(c, "types", {}) or {}).values()}
     names = ("T", "U", "V", "W", "X", "Y", "Z")
 
@@ -243,6 +271,16 @@ def _duck_plan(ctx: Any, fn: vibeir.Function) -> dict:
             used.add(trait)
             if trait not in sigs:
                 sigs[trait] = [_inline_member_signature(m, c) for m in _duck_members(vtype)]
+            if trait not in trait_members:
+                trait_members[trait] = [
+                    vibeir.Member(
+                        name=str(m.name), is_method=bool(m.is_method),
+                        params=list(m.params or []),
+                        return_type=m.return_type or _impl_return_vtype(c, m.name),
+                        vtype=m.vtype,
+                    )
+                    for m in _duck_members(vtype)
+                ]
             if trait not in plans["traits"]:
                 plans["traits"].append(trait)
 
@@ -268,6 +306,68 @@ def _duck_trait_lines(ctx: Any, name: str, owner: str = "") -> List[str]:
     if not sigs:
         lines.append("    // no required members")
     lines.append("}")
+    return lines
+
+
+# A trait method signature produced by ``_inline_member_signature``.
+_TRAIT_METHOD_RE = re.compile(
+    r"^\s*fn\s+([A-Za-z_]\w*)\s*\(\s*&self\s*(?:,\s*(.*?)\s*)?\)"
+    r"\s*(?:->\s*(.+?)\s*)?;\s*$",
+    re.S,
+)
+
+
+def _duck_trait_impl_lines(ctx: Any, name: str) -> List[str]:
+    """Implement a generated structural trait for every matching class.
+
+    Rust traits are nominal, so the trait generated from a Python duck type is
+    useless unless a concrete class explicitly implements it.  The signatures
+    are copied verbatim from the trait declaration, then each method delegates
+    to the inherent method (or field) already emitted for the class.
+    """
+    c = _context(ctx)
+    if c is None:
+        return []
+    sigs: List[str] = (getattr(c, "_duck_trait_sigs", {}) or {}).get(name) or []
+    if not sigs:
+        return []
+    required: dict = {}
+    for sig in sigs:
+        match = _TRAIT_METHOD_RE.match(sig)
+        if match is None:
+            continue
+        arg_names = [
+            part.split(":", 1)[0].strip()
+            for part in _split_generics(match.group(2) or "")
+        ]
+        required[match.group(1)] = (arg_names, sig)
+    if not required:
+        return []
+
+    lines: List[str] = []
+    for td in (getattr(c, "types", {}) or {}).values():
+        if (td.kind or "class").lower() not in ("class", "struct", "record"):
+            continue
+        own = {
+            str(m.name): m for m in (td.methods or [])
+            if getattr(m, "is_method", True)
+        }
+        fields = {str(f.name) for f in (td.fields or [])}
+        if not all(member in own or member in fields for member in required):
+            continue
+        lines.append("")
+        lines.append("impl %s for %s {" % (name, _rust_name(td.name)))
+        for member_name, (arg_names, sig) in required.items():
+            lines.append("    " + sig[:-1] + " {")
+            if member_name in fields and member_name not in own:
+                lines.append("        self.%s" % _rust_name(member_name))
+            else:
+                args = ", ".join(["self"] + [_rust_name(p) for p in arg_names])
+                lines.append("        %s::%s(%s)" % (
+                    _rust_name(td.name), _rust_name(member_name), args,
+                ))
+            lines.append("    }")
+        lines.append("}")
     return lines
 
 
@@ -688,6 +788,38 @@ def _infer_return_vtype(ctx: Any, fn: vibeir.Function) -> Optional[vibeir.VType]
     try:
         inferred: Optional[vibeir.VType] = None
         for stmt in _iter_stmts(fn.body):
+            if c is not None:
+                # Track local variables so ``return values`` resolves to the
+                # collection built earlier in the function instead of ``any``.
+                if stmt.kind == "var":
+                    local = stmt.vtype or (
+                        _infer_expr_vtype(c, stmt.expr) if stmt.expr is not None else None
+                    )
+                    c.vars[str(stmt.name)] = local
+                    continue
+                if stmt.kind == "for":
+                    source = _infer_expr_vtype(c, stmt.expr)
+                    args = _generic_args(source)
+                    c.vars[str(stmt.name)] = args[0] if args else None
+                    continue
+                if (stmt.kind == "expr" and stmt.expr is not None
+                        and stmt.expr.kind == "builtin"
+                        and str(stmt.expr.value).lower() in ("append", "add", "push")
+                        and stmt.expr.target is not None
+                        and stmt.expr.target.kind == "ident"):
+                    container = c.vars.get(str(stmt.expr.target.value))
+                    if (container is not None and _canon(container) in ("list", "set")
+                            and stmt.expr.args):
+                        element = _infer_expr_vtype(c, stmt.expr.args[0])
+                        if element is not None:
+                            old = _generic_args(container)
+                            if not old or _canon(old[0]) == "any":
+                                c.vars[str(stmt.expr.target.value)] = vibeir.VType(
+                                    name=container.name, original=container.original,
+                                    args=[element], kind=container.kind,
+                                    members=list(container.members or []),
+                                )
+                    continue
             if stmt.kind != "return" or stmt.expr is None:
                 continue
             found = _infer_expr_vtype(c, stmt.expr) or _vtype("any")
@@ -1013,6 +1145,31 @@ def _is_print(expr: vibeir.Expr) -> bool:
     )
 
 
+#: Canonical types that have ``Debug`` but no ``Display`` in Rust.
+_CONTAINER_CANON = frozenset({"list", "dict", "set", "tuple"})
+
+
+def _fmt_spec(ctx: Any, node: Optional[vibeir.Expr]) -> str:
+    """Return the Rust format trait to use for *node* (``""`` or ``"?"``).
+
+    ``Vec``/``HashMap``/``HashSet``/tuples and dynamic values cannot be
+    formatted with ``Display``; they need ``Debug``.  Scalars and values whose
+    type is unknown keep the default formatter so existing output (notably
+    ``println!("Hello, World!")``) stays byte-for-byte identical.
+    """
+    if node is None:
+        return ""
+    vtype = _infer_vtype(ctx, node)
+    if vtype is None:
+        vtype = _infer_expr_vtype(ctx, node)
+    if vtype is None:
+        return ""
+    kind = (getattr(vtype, "kind", "nominal") or "nominal").lower()
+    if kind in ("dynamic", "duck") or _canon(vtype) in _CONTAINER_CANON or _canon(vtype) == "any":
+        return "?"
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # Expression handlers
 # ---------------------------------------------------------------------------
@@ -1047,6 +1204,14 @@ def _binary(ctx: Any, node: vibeir.Expr) -> str:
     right = expr(ctx, node.right)
     if node.op == "**":
         return "(%s).pow(%s)" % (left, right)
+    if node.op == "+":
+        # Python's ``str + str`` concatenates; Rust's ``String + &str`` does
+        # not accept two owned Strings (or a literal on the left).  format!
+        # works for every combination and always yields an owned String.
+        left_type = _infer_vtype(ctx, node.left) or _infer_expr_vtype(ctx, node.left)
+        right_type = _infer_vtype(ctx, node.right) or _infer_expr_vtype(ctx, node.right)
+        if _canon(left_type) == "str" or _canon(right_type) == "str":
+            return 'format!("{}{}", %s, %s)' % (left, right)
     op = _BINARY_OPS.get(node.op, node.op)
     return "(%s %s %s)" % (left, op, right)
 
@@ -1073,10 +1238,13 @@ def _format_parts(ctx: Any, node: vibeir.Expr) -> tuple:
         if kind == "text":
             chunks.append(_escape_text(payload, interpolation=True))
             continue
+        debug = _fmt_spec(ctx, payload) == "?"
         spec = specs.get(index)
         if spec is None:
             spec = specs.get(str(index))
-        if spec:
+        if debug:
+            placeholder = "{:?}"
+        elif spec:
             spec_text = str(spec)
             if spec_text.endswith("f"):
                 spec_text = spec_text[:-1]
@@ -1110,7 +1278,8 @@ def _print(ctx: Any, node: vibeir.Expr) -> str:
             if values:
                 return "println!(%s, %s)" % (fmt, ", ".join(values))
             return "println!(%s)" % fmt
-    placeholders = _rust_string(" ".join(["{}"] * len(args)))
+    specs = ["{}" if _fmt_spec(ctx, a) != "?" else "{:?}" for a in args]
+    placeholders = _rust_string(" ".join(specs))
     rendered = ", ".join(expr(ctx, a) for a in args)
     return "println!(%s, %s)" % (placeholders, rendered)
 
@@ -1161,14 +1330,31 @@ def _resolve_constructor(ctx: Any, name: str) -> Optional[vibeir.Function]:
     return next((m for m in td.methods or [] if m.is_constructor), None)
 
 
+def _adapt_arg(ctx: Any, arg: vibeir.Expr, param: vibeir.Param,
+               param_index: int, generic_types: dict) -> str:
+    """Render one call argument so it matches the callee's Rust parameter."""
+    rendered = expr(ctx, arg)
+    spelling = generic_types.get(param_index)
+    if spelling and spelling.startswith("&") and not rendered.startswith("&"):
+        rendered = "&" + rendered
+    elif (param_index not in generic_types and _is_dynamic(param.vtype)
+            and _canon(_infer_vtype(ctx, arg)) != "any"
+            and not rendered.startswith("Box::new(")):
+        rendered = "Box::new(%s)" % rendered
+    # Rust string literals are ``&str`` while the canonical `str` type is an
+    # owned ``String``; Python's ``"..."`` argument needs an explicit conversion.
+    if (_canon(param.vtype) == "str" and rendered.startswith('"')
+            and arg.kind == "literal" and isinstance(arg.value, str)):
+        rendered += ".to_string()"
+    return rendered
+
+
 def _render_args(ctx: Any, node: vibeir.Expr,
                  params: Optional[List[vibeir.Param]] = None,
                  receiver: str = "",
                  fn: Optional[vibeir.Function] = None) -> str:
-    """Rust has no named arguments: map kwargs to positions and keep names in comments."""
+    """Rust has no named/default arguments: map both onto the callee signature."""
     positional, kwargs, stars = _split_args(node)
-    # A parameter rendered as ``Box<dyn ...>`` needs an explicit box at the
-    # call site: Rust does not box an owned value implicitly.
     sig_params = [
         (index, p) for index, p in enumerate(params or [])
         if str(p.name) not in (receiver, "self", "cls")
@@ -1176,33 +1362,42 @@ def _render_args(ctx: Any, node: vibeir.Expr,
     generic_types: dict = {}
     if fn is not None:
         generic_types = (_duck_plan(ctx, fn) or {}).get("param_types") or {}
-    parts = []
+
+    # The function registry supplies the parameter list; build the Rust
+    # argument vector in declaration order, filling omissions from defaults.
+    by_position: dict = {}
     for index, arg in enumerate(positional):
-        rendered = expr(ctx, arg)
         if index < len(sig_params):
             param_index, param = sig_params[index]
-            spelling = generic_types.get(param_index)
-            if spelling and spelling.startswith("&") and not rendered.startswith("&"):
-                rendered = "&" + rendered
-            elif (param_index not in generic_types and _is_dynamic(param.vtype)
-                    and _canon(_infer_vtype(ctx, arg)) != "any"
-                    and not rendered.startswith("Box::new(")):
-                rendered = "Box::new(%s)" % rendered
-        parts.append(rendered)
-    names = [str(p.name) for _index, p in sig_params]
-    expected = names[len(parts):len(parts) + len(kwargs)]
-    ordered = bool(kwargs) and set(expected) == set(kwargs)
-    if kwargs:
-        items = list(kwargs.items())
-        if ordered:
-            by_name = dict(items)
-            items = [(n, by_name[n]) for n in expected] + [
-                (n, v) for n, v in items if n not in expected
-            ]
+            by_position[index] = _adapt_arg(ctx, arg, param, param_index, generic_types)
         else:
-            parts.append("/* keyword arguments reordered */")
-        for name, value in items:
-            parts.append("/* %s */ %s" % (_rust_name(name), expr(ctx, value)))
+            by_position[index] = expr(ctx, arg)
+
+    for name, value in kwargs.items():
+        match = next(
+            (position for position, (_index, param) in enumerate(sig_params)
+             if str(param.name) == str(name)),
+            None,
+        )
+        if match is None:
+            by_position[len(by_position)] = "/* %s */ %s" % (
+                _rust_name(name), expr(ctx, value),
+            )
+            continue
+        param_index, param = sig_params[match]
+        rendered = _adapt_arg(ctx, value, param, param_index, generic_types)
+        by_position[match] = "/* %s */ %s" % (_rust_name(name), rendered)
+
+    for position, (param_index, param) in enumerate(sig_params):
+        if position in by_position:
+            continue
+        default = getattr(param, "default", None)
+        if default is not None:
+            by_position[position] = _adapt_arg(
+                ctx, default, param, param_index, generic_types,
+            )
+
+    parts = [by_position[position] for position in sorted(by_position)]
     for star in stars:
         parts.append("/* **kwargs %s */" % expr(ctx, star))
     return ", ".join(parts)
@@ -1302,23 +1497,16 @@ def _conditional(ctx: Any, node: vibeir.Expr) -> str:
 def _comprehension(ctx: Any, node: vibeir.Expr) -> str:
     data = node.data or {}
     var = _rust_name(data.get("var") or "item")
-    parts = [expr(ctx, data.get("iter")), ".iter()"]
+    # ``iter()`` yields references; ``filter`` then hands the closure a
+    # *double* reference, which Rust cannot use in arithmetic.  Cloning the
+    # items up front gives closures owned values and lets a collected Vec hold
+    # owned elements (as required by ``return [t for t in self.tasks ...]``).
+    parts = [expr(ctx, data.get("iter")), ".iter().cloned()"]
     filter_expr = data.get("filter")
     if filter_expr is not None:
         parts.append(".filter(|%s| %s)" % (var, expr(ctx, filter_expr)))
     parts.append(".map(|%s| %s)" % (var, expr(ctx, data.get("elt"))))
     if not data.get("generator"):
-        c = _context(ctx)
-        fn = getattr(c, "current_fn", None) if c else None
-        return_args = _generic_args(fn.return_type) if fn is not None else []
-        elt = data.get("elt")
-        # ``iter()`` yields references; clone them when a Vec of owned values
-        # is expected (e.g. ``return [task for task in self.tasks ...]``).
-        if (
-            return_args and _canon(return_args[0]) not in ("int", "float", "bool", "str", "any")
-            and isinstance(elt, vibeir.Expr) and elt.kind == "ident" and str(elt.value) == var
-        ):
-            parts.append(".cloned()")
         parts.append(".collect::<Vec<_>>()")
     return "".join(parts)
 
@@ -1429,7 +1617,18 @@ def _builtin(ctx: Any, node: vibeir.Expr) -> str:
             "read": "read_to_string", "close": "close",
         }
         if name == "append":
-            return "%s.push(%s)" % (recv, ", ".join(vals))
+            # Python keeps the caller's object after ``list.append(obj)``;
+            # Rust's Vec::push moves it.  Clone named, owned values so a later
+            # ``return obj`` (as in examples/task_manager.py) still works.
+            values = []
+            for arg_node, rendered in zip(args, vals):
+                vtype = _infer_vtype(ctx, arg_node) or _infer_expr_vtype(ctx, arg_node)
+                if (arg_node.kind == "ident" and vtype is not None
+                        and _canon(vtype) not in ("int", "float", "bool", "any")
+                        and not rendered.endswith(".clone()")):
+                    rendered = "%s.clone()" % rendered
+                values.append(rendered)
+            return "%s.push(%s)" % (recv, ", ".join(values))
         if name == "join":
             return "%s.join(%s)" % (recv, at(0))
         if name == "format":

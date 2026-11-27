@@ -15,12 +15,14 @@ from .expr import (
     _before,
     _has_builtin,
     _has_kind,
+    _has_list_print,
     _has_op,
     _has_print,
     _has_raw_text,
     _has_type,
     _has_vtype_kind,
     _inline_suffix,
+    _PY_PRINT_HELPER,
 )
 
 
@@ -147,6 +149,12 @@ def emit(module: vibeir.Module) -> str:
 
     has_decls = bool(module.types) or bool(module.functions)
     if body and has_decls:
+        body.append("")
+
+    # Collections passed to print() are rendered Python-style by a tiny helper;
+    # it is emitted only when needed so hello-world output stays byte-identical.
+    if _has_list_print(module):
+        body.extend(_PY_PRINT_HELPER.splitlines())
         body.append("")
 
     for td in module.types or []:

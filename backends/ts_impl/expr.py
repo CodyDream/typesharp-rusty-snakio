@@ -329,6 +329,213 @@ def _call_args(em: Any, e: Expr) -> str:
     return ", ".join(parts)
 
 
+# ---------------------------------------------------------------------------
+# print() rendering
+# ---------------------------------------------------------------------------
+# Python's ``print(x)`` and JS's ``console.log(x)`` disagree on two common
+# values: arrays are shown with spaces inside the brackets, and objects use
+# their custom ``__str__`` in Python.  Requests around this are deliberately
+# narrow: literals, numbers and strings keep their existing byte-identical
+# rendering; only values inferred to be arrays or class instances get a
+# Python-style conversion.
+
+_LIST_TYPE_NAMES = frozenset(
+    ("list", "vec", "array", "slice", "set", "hashset", "tuple"))
+
+
+def _name_is_list(text: object) -> bool:
+    """Whether a source type spelling denotes an array-like value."""
+    raw = str(text if text is not None else "").strip().lower()
+    return (raw in _LIST_TYPE_NAMES or raw.endswith("[]")
+            or raw.startswith("list<") or raw.startswith("array<")
+            or raw.startswith("vec<"))
+
+
+def _print_kind_of_type(vtype: Optional[VType], class_names) -> Optional[str]:
+    """Map an IR type to the only two kinds print() needs to special-case."""
+    vtype = _canonical(vtype)
+    if vtype is None:
+        return None
+    if str(getattr(vtype, "kind", "") or "").lower() == "duck":
+        return None
+    raw = str(vtype.name or vtype.original or "").strip()
+    if _name_is_list(raw):
+        return "list"
+    base = raw.lower().replace("std::", "").split("<")[0]
+    if base in _LIST_TYPE_NAMES or base.endswith("[]"):
+        return "list"
+    if raw in class_names or base in {str(c).lower() for c in class_names}:
+        return "class"
+    return None
+
+
+class PrintTypes:
+    """Minimal type inference used only by ``print`` argument rendering.
+
+    The IR emitted by the frontends leaves most expressions untyped, so this
+    collects the few facts that matter for output formatting: which names hold
+    arrays, which hold class instances, and what functions return.  Unknowns
+    are simply reported as ``None`` and keep the legacy rendering.
+    """
+
+    def __init__(self, class_names=()):
+        self.class_names = {str(name) for name in class_names if name}
+        self.assigns: Dict[str, Any] = {}
+        self.annotations: Dict[str, Any] = {}
+        self.returns: Dict[str, List[Any]] = {}
+        self.return_types: Dict[str, Any] = {}
+        self._cache: Dict[int, Optional[str]] = {}
+
+    def kind(self, e: Any, stack: Optional[set] = None) -> Optional[str]:
+        if e is None:
+            return None
+        key = id(e)
+        if key in self._cache:
+            return self._cache[key]
+        active = set(stack or ())
+        if key in active:
+            return None  # cycle in the inferred facts; stay conservative
+        active.add(key)
+        result = self._kind(e, active)
+        self._cache[key] = result
+        return result
+
+    def _kind(self, e: Any, stack: set) -> Optional[str]:
+        kind = getattr(e, "kind", None)
+        if kind == "literal":
+            return "list" if isinstance(_mget(e, "value", None), (list, tuple)) else None
+        if kind == "ident":
+            name = str(_mget(e, "value", None) or "")
+            annotated = self.annotations.get(name)
+            if annotated is not None:
+                found = _print_kind_of_type(annotated, self.class_names)
+                if found:
+                    return found
+            if name in self.assigns:
+                return self.kind(self.assigns[name], stack)
+            return None
+        if kind == "new":
+            found = _print_kind_of_type(_mget(e, "vtype", None), self.class_names)
+            if found:
+                return found
+            name = str(_mget(e, "value", None) or "")
+            if _name_is_list(name):
+                return "list"
+            if name in self.class_names:
+                return "class"
+            return None
+        if kind == "builtin":
+            found = _print_kind_of_type(_mget(e, "vtype", None), self.class_names)
+            if found:
+                return found
+            if str(_mget(e, "value", None) or "").lower() in ("list", "sorted"):
+                return "list"
+            return None
+        if kind == "call":
+            found = _print_kind_of_type(_mget(e, "vtype", None), self.class_names)
+            if found:
+                return found
+            target = _mget(e, "target", None)
+            if isinstance(target, Expr) and getattr(target, "kind", None) == "ident":
+                name = str(_mget(target, "value", None) or "")
+                if name in self.class_names:
+                    return "class"  # constructor call
+                known = {self.kind(r, stack) for r in self.returns.get(name, [])}
+                known.discard(None)
+                if len(known) == 1:
+                    return next(iter(known))
+                annotated = self.return_types.get(name)
+                if annotated is not None:
+                    return _print_kind_of_type(annotated, self.class_names)
+            return None
+        if kind == "comprehension":
+            return None if (e.data or {}).get("generator") else "list"
+        if kind == "conditional":
+            then_kind = self.kind((e.data or {}).get("then"), stack)
+            else_kind = self.kind((e.data or {}).get("else"), stack)
+            return then_kind if then_kind and then_kind == else_kind else None
+        if kind == "cast":
+            return _print_kind_of_type(_mget(e, "vtype", None), self.class_names)
+        return None
+
+
+def build_print_types(module: Any) -> PrintTypes:
+    """Collect the small set of facts needed to render print() arguments."""
+    types = getattr(module, "types", None) or []
+    ctx = PrintTypes([_mget(t, "name", "") for t in types])
+
+    def collect(body: Any, fn_name: Optional[str] = None) -> None:
+        for st in body or []:
+            skind = _mget(st, "kind", None)
+            if skind == "var":
+                name = str(_mget(st, "name", "") or "")
+                if name:
+                    vtype = _mget(st, "vtype", None)
+                    if vtype is not None:
+                        ctx.annotations[name] = vtype
+                    if _mget(st, "expr", None) is not None:
+                        ctx.assigns[name] = _mget(st, "expr")
+            elif skind == "assign":
+                target = _mget(st, "target", None)
+                if isinstance(target, Expr) and getattr(target, "kind", None) == "ident":
+                    name = str(_mget(target, "value", None) or "")
+                    if name:
+                        ctx.assigns[name] = _mget(st, "expr", None)
+            elif skind == "return" and fn_name and _mget(st, "expr", None) is not None:
+                ctx.returns.setdefault(fn_name, []).append(_mget(st, "expr"))
+            for key in ("body", "orelse"):
+                nested = _mget(st, key, None)
+                if nested:
+                    collect(nested, fn_name)
+
+    for fn in getattr(module, "functions", None) or []:
+        name = str(_mget(fn, "name", "") or "")
+        rtype = _mget(fn, "return_type", None)
+        if name and rtype is not None:
+            ctx.return_types[name] = rtype
+        for param in _mget(fn, "params", None) or []:
+            pname = str(_mget(param, "name", "") or "")
+            vtype = _mget(param, "vtype", None)
+            if pname and vtype is not None:
+                ctx.annotations[pname] = vtype
+        collect(_mget(fn, "body", None), name)
+    for decl in types:
+        for method in _mget(decl, "methods", None) or []:
+            for param in _mget(method, "params", None) or []:
+                pname = str(_mget(param, "name", "") or "")
+                vtype = _mget(param, "vtype", None)
+                if pname and vtype is not None:
+                    ctx.annotations[pname] = vtype
+            collect(_mget(method, "body", None), None)
+    return ctx
+
+
+def _emit_print_args(em: Any, args: List[Expr]) -> str:
+    """Render print arguments with Python-compatible array/object formatting."""
+    ctx = getattr(em, "print_types", None)
+    parts: List[str] = []
+    for arg in args or []:
+        text = em.expr(arg)
+        found = ctx.kind(arg) if ctx is not None else None
+        if found == "list":
+            parts.append('"[" + %s.join(", ") + "]"' % _safe_target(text))
+        elif found == "class":
+            parts.append("String(%s)" % text)
+        else:
+            parts.append(text)
+    # Python's print() separates positional arguments with a single space,
+    # which is also what console.log() does for multiple arguments.
+    return ", ".join(parts)
+
+
+def _print_args(em: Any, e: Expr) -> str:
+    """Print call arguments; keep the legacy kwargs passthrough untouched."""
+    data = e.data or {}
+    if data.get("kwargs") or data.get("star_kwargs"):
+        return _call_args(em, e)
+    return _emit_print_args(em, list(e.args or []))
+
+
 def _comp_chain(em: Any, data: dict, reduce: bool = False) -> str:
     """Render a comprehension as ``iter.filter(...).map(...)`` (optionally reduce)."""
     var = _name(data.get("var") or "x")
@@ -410,9 +617,9 @@ def _emit_call(em: Any, e: Expr) -> str:
     target = e.target
     is_print = (target is not None and target.kind == "ident"
                 and str(target.value).strip() == "print")
-    args = _call_args(em, e)
     if is_print:
-        return "console.log(%s)" % args
+        return "console.log(%s)" % _print_args(em, e)
+    args = _call_args(em, e)
     if (target is not None and target.kind == "ident"
             and str(target.value) in getattr(em, "class_names", ())):
         return "new %s(%s)" % (_name(target.value), args)
@@ -535,7 +742,7 @@ def _emit_builtin(em: Any, e: Expr) -> str:
         return "%s.%s(%s)" % (em.expr(e.target), method, _call_args(em, e))
     args = list(e.args or [])
     if name == "print":
-        return "console.log(%s)" % _call_args(em, e)
+        return "console.log(%s)" % _print_args(em, e)
     if name == "len":
         return "(%s).length" % (em.expr(args[0]) if args else "[]")
     if name == "sum":

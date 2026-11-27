@@ -37,6 +37,10 @@ def _emit_var(st: vibeir.Stmt, level: int, ctx=None) -> List[str]:
     type_name = _map_type(st.vtype, default="auto")
     qualifier = "" if getattr(st, "mutable", True) else "const "
     expected = "" if type_name == "auto" else type_name
+    if not expected and ctx is not None:
+        # An unannotated ``values = []`` still has an inferred element type
+        # from later .append() calls; pass it to container literal emitters.
+        expected = (ctx.types or {}).get(st.name, "")
     child = with_ctx(ctx, expected_type=expected)
     dynamic = bool(st.vtype is not None
                    and getattr(st.vtype, "kind", "nominal") == "dynamic")
@@ -98,7 +102,10 @@ def _emit_for(st: vibeir.Stmt, level: int, ctx=None) -> List[str]:
     pad = INDENT * level
     ctx = with_ctx(ctx, level=level)
     # VibeIR 'for' always carries an iterable -> range-based for in C++.
-    lines = ["%sfor (auto %s : %s) {" % (pad, st.name, _emit_expr(st.expr, ctx))]
+    # ``auto&&`` binds to the actual element (Python's loop variable refers to
+    # the object, it does not copy it) and works for both lvalue containers
+    # and temporary vector literals such as ``std::vector<int>{1, 2, 3}``.
+    lines = ["%sfor (auto&& %s : %s) {" % (pad, st.name, _emit_expr(st.expr, ctx))]
     element = _elem_type(_expr_cpp_type(st.expr, ctx))
     child_types = dict(ctx.types or {})
     if element:

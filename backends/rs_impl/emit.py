@@ -13,9 +13,12 @@ from .expr import (
     Context,
     _after,
     _before,
+    _collect,
     _duck_plan,
+    _duck_trait_impl_lines,
     _duck_trait_lines,
     _has_type,
+    _infer_return_vtype,
     _inline_suffix,
     _promote_dynamic_params,
     _rust_name,
@@ -94,6 +97,23 @@ def emit(module: vibeir.Module) -> str:
     for td in (module.types if module else []) or []:
         for method in (td.methods if td else []) or []:
             _promote_dynamic_params(ctx, method)
+
+    # Resolve unannotated return types once, up front.  Call sites need the
+    # inferred type to choose a `println!` format specifier, and generic trait
+    # stubs need it to agree with their implementations.  Storing it back on
+    # the function makes the whole module consistent regardless of emit order.
+    def resolve_return(fn) -> None:
+        if fn.return_type is None and not getattr(fn, "is_entry", False) \
+                and not getattr(fn, "is_constructor", False):
+            inferred = _infer_return_vtype(ctx, fn)
+            if inferred is not None:
+                fn.return_type = inferred
+
+    for fn in (module.functions if module else []) or []:
+        resolve_return(fn)
+    for td in (module.types if module else []) or []:
+        for method in (td.methods if td else []) or []:
+            resolve_return(method)
     body.extend(_before(comments, 0))
 
     imports: List[str] = []
@@ -113,9 +133,20 @@ def emit(module: vibeir.Module) -> str:
         else:
             imports.append("use %s;" % text)
 
-    # HashMap is the Rust spelling of the canonical `dict` type.
-    if _has_type(module, "dict"):
+    # HashMap is the Rust spelling of the canonical `dict` type.  Annotated
+    # types are not the only source: a plain ``{"a": 1}`` literal is a `new`
+    # expression with no VType of its own.
+    exprs: List[vibeir.Expr] = []
+    _collect(module, vibeir.Expr, exprs)
+    literal_containers = {
+        str(node.value or "").lower()
+        for node in exprs
+        if node.kind == "new"
+    }
+    if _has_type(module, "dict") or "dict" in literal_containers:
         add_import("std::collections::HashMap")
+    if _has_type(module, "set") or "set" in literal_containers:
+        add_import("std::collections::HashSet")
     for imp in module.imports or []:
         if _is_python_stdlib_import(imp.path):
             continue
@@ -145,6 +176,7 @@ def emit(module: vibeir.Module) -> str:
                 lines = _duck_trait_lines(ctx, name, owner)
                 if lines:
                     body.extend(lines)
+                    body.extend(_duck_trait_impl_lines(ctx, name))
                     body.append("")
 
     for td in module.types or []:

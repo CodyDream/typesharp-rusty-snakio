@@ -17,6 +17,7 @@ from .expr import (
     _context,
     _field_target_name,
     _indent,
+    _infer_expr_vtype,
     _infer_vtype,
     _inline_suffix,
     _rust_name,
@@ -69,8 +70,13 @@ def _var(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     typ = ": " + _rust_type(node.vtype) if node.vtype is not None else ""
     if node.expr is not None:
         c = _context(ctx)
-        if c is not None and node.vtype is not None:
-            c.vars[node.name] = node.vtype
+        if c is not None:
+            # Remember inferred local types so later expressions (notably
+            # ``println!`` format selection and return inference) know that a
+            # variable holds a Vec/HashMap rather than an unknown value.
+            c.vars[node.name] = node.vtype or (
+                _infer_expr_vtype(ctx, node.expr) or _infer_vtype(ctx, node.expr)
+            )
         rendered = _emit_expr(ctx, node.expr, node.vtype)
         return ["%slet %s%s%s = %s;%s" % (
             ind, mut, name, typ, _coerce(ctx, rendered, node.vtype, node.expr), suffix,

@@ -18,6 +18,7 @@ from .expr import (
     _cs_type,
     _field_target_name,
     _indent,
+    _infer_vtype,
     _inline_suffix,
     _strip_outer_parens,
     expr,
@@ -51,11 +52,15 @@ def _var(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     if (node.vtype is not None
             and str(getattr(node.vtype, "kind", "nominal") or "nominal").lower() == "dynamic"):
         note = " // dynamic"
+    c = _context(ctx)
     if node.expr is not None:
+        if c is not None and node.vtype is None:
+            # Remember inferred local types so later expressions (e.g. a
+            # comprehension over a list literal) can narrow their elements.
+            c.vars[node.name] = _infer_vtype(c, node.expr)
         return ["%s%s %s = %s;%s%s" % (
             ind, spelling, name, _emit_expr(ctx, node.expr, node.vtype), suffix, note,
         )]
-    c = _context(ctx)
     if c is not None:
         c.vars[node.name] = node.vtype
     return ["%s%s %s;%s%s" % (ind, spelling, name, suffix, note)]

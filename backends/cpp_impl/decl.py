@@ -111,6 +111,36 @@ def _expr_type(expr: Optional[vibeir.Expr], locals_: Dict[str, str],
             return "int"
     if kind == "conditional":
         return _expr_type(expr.data.get("then"), locals_, params, members)
+    if kind == "binary":
+        left = _expr_type(expr.left, locals_, params, members)
+        right = _expr_type(expr.right, locals_, params, members)
+        return left or right or ""
+    return ""
+
+
+def _local_append_elem_type(name: str, stmts: List[vibeir.Stmt],
+                            locals_: Dict[str, str], params: Dict[str, str],
+                            members: Dict[str, str]) -> str:
+    """Infer an empty local list's element type from later ``.append()`` calls.
+
+    Python's ``values = []`` carries no element type.  A later
+    ``values.append(i + n)`` does, so use it when choosing the C++
+    ``std::vector<T>`` element type (otherwise the vector silently becomes
+    ``std::vector<std::string>`` and the pushed integers fail to compile).
+    """
+    for st in _all_stmts(stmts):
+        if st.kind != "expr" or st.expr is None or st.expr.kind != "builtin":
+            continue
+        call = st.expr
+        if str(call.value or "") != "append" or not call.args:
+            continue
+        target = call.target
+        if (target is None or target.kind != "ident"
+                or str(target.value or "") != name):
+            continue
+        found = _expr_type(call.args[0], locals_, params, members)
+        if found:
+            return found
     return ""
 
 
@@ -128,6 +158,14 @@ def _local_types(fn: vibeir.Function, members: Optional[Dict[str, str]] = None
                 types[p.name] = mapped
     types["__receiver__"] = fn.receiver or "self"
 
+    # Register loop variables first so an empty list's later
+    # ``.append(loop_var + ...)`` can be typed against them.
+    for st in _all_stmts(fn.body):
+        if st.kind == "for":
+            element = _elem_type(_expr_type(st.expr, types, params, members))
+            if element:
+                types[st.name] = element
+
     for st in _all_stmts(fn.body):
         if st.kind == "var":
             if st.vtype is not None:
@@ -137,12 +175,20 @@ def _local_types(fn: vibeir.Function, members: Optional[Dict[str, str]] = None
                     continue
             if st.expr is not None and st.name not in types:
                 inferred = _expr_type(st.expr, types, params, members)
+                empty_list = (
+                    getattr(st.expr, "kind", "") == "new"
+                    and str(getattr(st.expr, "value", "") or "").lower() == "list"
+                    and not (getattr(st.expr, "args", None) or [])
+                )
+                if empty_list:
+                    # _expr_type() defaults an empty list to vector<string>;
+                    # a later .append() is a much better element-type hint.
+                    elem = _local_append_elem_type(
+                        st.name, fn.body, types, params, members)
+                    if elem:
+                        inferred = "std::vector<%s>" % elem
                 if inferred:
                     types[st.name] = inferred
-        elif st.kind == "for":
-            element = _elem_type(_expr_type(st.expr, types, params, members))
-            if element:
-                types[st.name] = element
     return types
 
 

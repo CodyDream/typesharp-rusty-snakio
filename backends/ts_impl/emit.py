@@ -18,6 +18,7 @@ from .expr import (
     _member_is_method,
     _member_name,
     _name,
+    build_print_types,
 )
 from .stmt import StmtMixin
 
@@ -74,6 +75,8 @@ class _Emitter(ExprMixin, StmtMixin, DeclMixin):
         self.class_names = set()
         # Protocol name -> required members (derived from TypeDecl.kind).
         self.protocol_members_map: Dict[str, List[Dict[str, Any]]] = {}
+        # Minimal inferred types used only to render print() arguments.
+        self.print_types = None
 
     def add(self, indent: int, text: str) -> None:
         self.lines.append((" " * indent + text) if text else "")
@@ -85,6 +88,7 @@ def emit(module: Module) -> str:
         return ""
     em = _Emitter()
     em.class_names = {t.name for t in module.types or []}
+    em.print_types = build_print_types(module)
     em.protocol_members_map = {
         t.name: _protocol_members(t)
         for t in module.types or []
@@ -121,6 +125,7 @@ def emit(module: Module) -> str:
             child.receiver = em.receiver
             child.class_names = set(em.class_names)
             child.protocol_members_map = em.protocol_members_map
+            child.print_types = em.print_types
             child.stmts(fn.body or [], 0)
             if child.lines:
                 push(em.decorate(fn.comments, child.lines, 0))

@@ -49,6 +49,7 @@ class Context:
         self.current_fn: Optional[vibeir.Function] = None
         self.current_type: Optional[vibeir.TypeDecl] = None
         self.expected_vtype: Optional[vibeir.VType] = None
+        self.print_types: Optional[_PrintTypes] = None
         for fn in (module.functions if module else []) or []:
             self.functions[fn.name] = fn
         for td in (module.types if module else []) or []:
@@ -454,7 +455,10 @@ def _cs_type(vtype: Optional[vibeir.VType], fallback: str = "object",
     name = _canon(vtype)
     args = _generic_args(vtype)
     if name == "list":
-        return "List<%s>" % _cs_type(args[0] if args else None, fallback="object", ctx=ctx)
+        # An element type that cannot be inferred becomes ``dynamic`` (never
+        # ``object``): operators must keep working on collection elements.
+        element = args[0] if args else vibeir.dynamic_type()
+        return "List<%s>" % _cs_type(element, ctx=ctx)
     if name == "dict":
         key = args[0] if len(args) > 0 else None
         val = args[1] if len(args) > 1 else None
@@ -477,65 +481,339 @@ def _vtype(name: str, args: Optional[List[vibeir.VType]] = None) -> vibeir.VType
     return vibeir.VType(name=name, original=name, args=list(args or []))
 
 
-def _infer_vtype(ctx: Any, node: Optional[vibeir.Expr]) -> Optional[vibeir.VType]:
-    """Best-effort type inference used for collection operations."""
+_MISSING = object()
+
+
+def _is_unknown_vtype(vtype: Optional[vibeir.VType]) -> bool:
+    """True when *vtype* carries no usable static type information."""
+    if vtype is None:
+        return True
+    if str(getattr(vtype, "kind", "nominal") or "nominal").lower() == "dynamic":
+        return True
+    return _canon(vtype) in ("any", "void", "none")
+
+
+def _merge_vtypes(types: List[Optional[vibeir.VType]]) -> vibeir.VType:
+    """Merge several inferred element types into one usable C# type.
+
+    Concrete types win over unknown ones; numeric types widen to ``double``;
+    genuinely conflicting values become ``dynamic`` so that operators such as
+    ``+`` and ``%`` still compile instead of failing on ``object`` (CS0019).
+    """
+    result: Optional[vibeir.VType] = None
+    for vtype in types:
+        if vtype is None or _is_unknown_vtype(vtype):
+            continue
+        if result is None or _is_unknown_vtype(result):
+            result = vtype
+            continue
+        left, right = _canon(result), _canon(vtype)
+        if left == right:
+            continue
+        if {left, right} == {"int", "float"}:
+            result = _vtype("float")
+            continue
+        return vibeir.dynamic_type()
+    return result if result is not None else vibeir.dynamic_type()
+
+
+def _infer_vtype(ctx: Any, node: Optional[vibeir.Expr],
+                 _seen: Optional[Set[int]] = None) -> Optional[vibeir.VType]:
+    """Best-effort type inference used for collection operations.
+
+    The frontends leave almost every expression untyped, so this walks the few
+    node shapes that determine a C# generic argument: literals, names, list /
+    set / tuple / dict literals, arithmetic, comprehensions and calls.  A type
+    that cannot be narrowed is represented as ``dynamic`` rather than ``object``
+    so arithmetic on an element still compiles.
+    """
     if node is None:
         return None
     c = _context(ctx)
-    if node.kind == "literal":
-        value = node.value
-        if isinstance(value, bool):
-            return _vtype("bool")
-        if isinstance(value, int):
-            return _vtype("int")
-        if isinstance(value, float):
-            return _vtype("float")
-        if isinstance(value, str):
-            return _vtype("str")
+    seen = set() if _seen is None else _seen
+    key = id(node)
+    if key in seen:
         return None
-    if node.kind == "ident":
-        return c.vars.get(node.value) if c else None
-    if node.kind == "field":
-        if c and node.value in c.fields:
-            return c.fields[node.value]
-        return _infer_vtype(c, node.target)
-    if node.kind == "new":
-        if node.vtype is not None:
-            return node.vtype
-        container = str(node.value or "").lower()
-        if container in ("list", "tuple", "set"):
-            args = [_infer_vtype(c, a) or _vtype("any") for a in (node.args or [])]
-            return _vtype("list", args)
-        if container == "dict":
-            return _vtype("dict")
-        return vibeir.parse_type(container)
-    if node.kind == "call":
-        target = node.target
-        name = target.value if target and target.kind == "ident" else (
-            target.value if target and target.kind == "field" else ""
-        )
-        if c:
-            fn = c.functions.get(name) or c.methods.get(name)
-            if fn is not None:
-                return fn.return_type
-        # A call to a type name is a constructor of that custom type.
-        if name and name[:1].isupper():
-            return vibeir.parse_type(name)
-    if node.kind == "builtin":
-        name = str(node.value or "").lower()
-        if name == "len":
-            return _vtype("int")
-        if name in ("str", "repr", "ascii"):
+    seen.add(key)
+
+    def infer(child: Optional[vibeir.Expr]) -> Optional[vibeir.VType]:
+        return _infer_vtype(c, child, seen)
+
+    try:
+        if node.kind == "literal":
+            value = node.value
+            if isinstance(value, bool):
+                return _vtype("bool")
+            if isinstance(value, int):
+                return _vtype("int")
+            if isinstance(value, float):
+                return _vtype("float")
+            if isinstance(value, str):
+                return _vtype("str")
+            if value is None:
+                return vibeir.dynamic_type()
+            return None
+        if node.kind == "ident":
+            return c.vars.get(node.value) if c else None
+        if node.kind == "field":
+            if c and node.value in c.fields:
+                return c.fields[node.value]
+            return infer(node.target)
+        if node.kind == "new":
+            if node.vtype is not None:
+                return node.vtype
+            container = str(node.value or "").lower()
+            args = node.args or []
+            if container == "dict":
+                keys: List[Optional[vibeir.VType]] = []
+                vals: List[Optional[vibeir.VType]] = []
+                for arg in args:
+                    if arg.kind == "binary" and arg.op == ":":
+                        keys.append(infer(arg.left))
+                        vals.append(infer(arg.right))
+                    else:
+                        keys.append(vibeir.dynamic_type())
+                        vals.append(infer(arg))
+                return _vtype("dict", [_merge_vtypes(keys), _merge_vtypes(vals)])
+            if container in ("list", "tuple", "set"):
+                return _vtype(container, [_merge_vtypes([infer(a) for a in args])])
+            return vibeir.parse_type(container)
+        if node.kind == "call":
+            target = node.target
+            name = target.value if target and target.kind == "ident" else (
+                target.value if target and target.kind == "field" else ""
+            )
+            if c:
+                fn = c.functions.get(name) or c.methods.get(name)
+                if fn is not None:
+                    return fn.return_type
+            # A call to a type name is a constructor of that custom type.
+            if name and name[:1].isupper():
+                return vibeir.parse_type(name)
+        if node.kind == "builtin":
+            name = str(node.value or "").lower()
+            if name == "len":
+                return _vtype("int")
+            if name in ("str", "repr", "ascii"):
+                return _vtype("str")
+            if name in ("list", "range"):
+                return _vtype("list", [_vtype("int")])
+            if name == "sum":
+                return _vtype("int")
+            if name == "sorted":
+                source = infer(node.args[0]) if node.args else None
+                element = source.args[0] if (source is not None
+                                             and _canon(source) == "list"
+                                             and source.args) else vibeir.dynamic_type()
+                return _vtype("list", [element])
+            if node.target is not None:
+                return infer(node.target)
+        if node.kind == "binary":
+            op = str(node.op or "")
+            if op in ("==", "!=", "===", "!==", "<", ">", "<=", ">=",
+                      "and", "or", "is", "is not", "in", "not in"):
+                return _vtype("bool")
+            if op in (":", "="):
+                return infer(node.right)
+            if op in ("+", "-", "*", "/", "//", "%", "**", "mod"):
+                if op == "**":
+                    # Emitted as Math.Pow, which always returns double.
+                    return _vtype("float")
+                left, right = infer(node.left), infer(node.right)
+                if op == "+" and (_canon(left) == "str" or _canon(right) == "str"):
+                    return _vtype("str")
+                kinds = {_canon(t) for t in (left, right) if not _is_unknown_vtype(t)}
+                if kinds <= {"int", "bool"}:
+                    return _vtype("int") if "int" in kinds else _vtype("bool")
+                if kinds <= {"int", "bool", "float"} and "float" in kinds:
+                    return _vtype("float")
+                return None
+        if node.kind == "comprehension":
+            data = node.data or {}
+            source = infer(data.get("iter"))
+            element = (source.args[0] if (source is not None
+                                          and _canon(source) == "list"
+                                          and source.args) else vibeir.dynamic_type())
+            var = str(data.get("var") or "")
+            saved = _MISSING
+            if c and var:
+                saved = c.vars.get(var, _MISSING)
+                c.vars[var] = element
+            try:
+                elt = infer(data.get("elt"))
+            finally:
+                if saved is not _MISSING and c:
+                    if saved is None:
+                        c.vars.pop(var, None)
+                    else:
+                        c.vars[var] = saved
+                elif c and var and saved is _MISSING:
+                    c.vars.pop(var, None)
+            return _vtype("list", [elt if elt is not None else vibeir.dynamic_type()])
+        if node.kind == "fstring":
             return _vtype("str")
-        if name == "list":
-            return _vtype("list")
-        if name == "sorted":
-            return _vtype("list")
-        if node.target is not None:
-            return _infer_vtype(c, node.target)
-    if node.kind == "conditional" and isinstance(node.data, dict):
-        return _infer_vtype(c, node.data.get("then"))
-    return None
+        if node.kind == "typecheck":
+            return _vtype("bool")
+        if node.kind == "conditional" and isinstance(node.data, dict):
+            return _merge_vtypes([infer(node.data.get("then")),
+                                  infer(node.data.get("else"))])
+        return None
+    finally:
+        seen.discard(key)
+
+
+# ---------------------------------------------------------------------------
+# Python-compatible printing of collections
+# ---------------------------------------------------------------------------
+
+class _PrintTypes:
+    """Facts about which ``print`` arguments hold a collection.
+
+    The frontends leave prints untyped, so this collects assignment and return
+    facts once per module and reuses :func:`_infer_vtype` for the node shapes
+    that matter.  Only collection arguments get reformatted; every other print
+    argument keeps its existing rendering.
+    """
+
+    def __init__(self, module: Optional[vibeir.Module]) -> None:
+        self.annotations: Dict[str, vibeir.VType] = {}
+        self.assigns: Dict[str, vibeir.Expr] = {}
+        self.returns: Dict[str, List[vibeir.Expr]] = {}
+        self.return_types: Dict[str, vibeir.VType] = {}
+        self._cache: Dict[int, bool] = {}
+        self._collect(module)
+
+    def _collect(self, module: Optional[vibeir.Module]) -> None:
+        if module is None:
+            return
+
+        def walk(stmts: Any, fn_name: Optional[str] = None) -> None:
+            for stmt in stmts or []:
+                if not isinstance(stmt, vibeir.Stmt):
+                    continue
+                kind = stmt.kind
+                if kind == "var" and stmt.name:
+                    if stmt.vtype is not None:
+                        self.annotations[str(stmt.name)] = stmt.vtype
+                    if stmt.expr is not None:
+                        self.assigns[str(stmt.name)] = stmt.expr
+                elif (kind == "assign" and stmt.target is not None
+                      and stmt.target.kind == "ident" and stmt.expr is not None):
+                    self.assigns[str(stmt.target.value)] = stmt.expr
+                elif kind == "return" and fn_name and stmt.expr is not None:
+                    self.returns.setdefault(fn_name, []).append(stmt.expr)
+                walk(getattr(stmt, "body", None), fn_name)
+                walk(getattr(stmt, "orelse", None), fn_name)
+
+        for fn in (module.functions or []):
+            name = str(fn.name or "")
+            if fn.return_type is not None:
+                self.return_types[name] = fn.return_type
+            for param in (fn.params or []):
+                if param.vtype is not None:
+                    self.annotations[str(param.name)] = param.vtype
+            walk(fn.body, name)
+        for td in (module.types or []):
+            for method in (td.methods or []):
+                for param in (method.params or []):
+                    if param.vtype is not None:
+                        self.annotations[str(param.name)] = param.vtype
+                walk(method.body, str(method.name or ""))
+
+    def is_list(self, node: Optional[vibeir.Expr],
+                stack: Optional[Set[int]] = None) -> bool:
+        if not isinstance(node, vibeir.Expr):
+            return False
+        key = id(node)
+        if key in self._cache:
+            return self._cache[key]
+        active = set() if stack is None else stack
+        if key in active:
+            return False
+        active.add(key)
+        try:
+            result = self._is_list(node, active)
+            self._cache[key] = result
+            return result
+        finally:
+            active.discard(key)
+
+    def _is_list(self, node: vibeir.Expr, stack: Set[int]) -> bool:
+        kind = node.kind
+        if kind == "literal":
+            return isinstance(node.value, (list, tuple))
+        if kind == "new":
+            inferred = _infer_vtype(None, node)
+            return inferred is not None and _canon(inferred) in ("list", "set", "tuple")
+        if kind == "comprehension":
+            return not bool((node.data or {}).get("generator"))
+        if kind == "ident":
+            name = str(node.value or "")
+            vtype = self.annotations.get(name)
+            if vtype is not None and _canon(vtype) == "list":
+                return True
+            assigned = self.assigns.get(name)
+            return assigned is not None and self.is_list(assigned, stack)
+        if kind == "call":
+            target = node.target
+            if target is not None and target.kind in ("ident", "field"):
+                name = str(target.value or "")
+                vtype = self.return_types.get(name)
+                if vtype is not None and _canon(vtype) == "list":
+                    return True
+                returns = self.returns.get(name) or []
+                if returns:
+                    return all(self.is_list(expr_node, stack) for expr_node in returns)
+            return False
+        if kind == "builtin":
+            name = str(node.value or "").lower()
+            if name in ("list", "sorted", "reversed"):
+                return True
+            inferred = _infer_vtype(None, node)
+            return inferred is not None and _canon(inferred) == "list"
+        if kind == "conditional" and isinstance(node.data, dict):
+            left = self.is_list(node.data.get("then"), stack)
+            right = self.is_list(node.data.get("else"), stack)
+            return left and right
+        if kind == "cast":
+            inferred = _infer_vtype(None, node)
+            return inferred is not None and _canon(inferred) == "list"
+        return False
+
+
+def _print_types(ctx: Any) -> _PrintTypes:
+    c = _context(ctx)
+    if c is None:
+        return _PrintTypes(None)
+    if c.print_types is None:
+        c.print_types = _PrintTypes(c.module)
+    return c.print_types
+
+
+def _is_list_print_arg(ctx: Any, node: Optional[vibeir.Expr]) -> bool:
+    """Whether *node* prints as a Python list and needs special formatting."""
+    return _print_types(ctx).is_list(node)
+
+
+#: Helper emitted only when a collection is passed to ``print``.  It mirrors
+#: Python's rendering closely enough for the differential suite (quoted string
+#: elements, lowercase booleans, ``None``) without any external dependency.
+_PY_PRINT_HELPER = """internal static class VibePrint
+{
+    public static string Format(object value)
+    {
+        if (value == null) return "None";
+        if (value is string text) return "'" + text + "'";
+        if (value is bool flag) return flag ? "true" : "false";
+        if (value is System.Collections.IEnumerable items)
+        {
+            var parts = new System.Collections.Generic.List<string>();
+            foreach (var item in items) parts.Add(Format(item));
+            return "[" + string.Join(", ", parts) + "]";
+        }
+        return value.ToString() ?? "";
+    }
+}"""
 
 
 def _is_str_expr(ctx: Any, node: Optional[vibeir.Expr]) -> bool:
@@ -701,6 +979,20 @@ def _has_print(module: vibeir.Module) -> bool:
     return any(_is_print(e) for e in found)
 
 
+def _has_list_print(module: vibeir.Module) -> bool:
+    """True when some ``print`` argument holds a collection."""
+    found: List[vibeir.Expr] = []
+    _collect(module, vibeir.Expr, found)
+    types = _PrintTypes(module)
+    for node in found:
+        is_print = _is_print(node) or (
+            node.kind == "builtin" and str(node.value or "").lower() == "print"
+        )
+        if is_print and any(types.is_list(arg) for arg in (node.args or [])):
+            return True
+    return False
+
+
 def _has_raw_text(module: vibeir.Module, needle: str) -> bool:
     found: List[str] = []
     _collect(module, str, found)
@@ -826,8 +1118,13 @@ def _unary(ctx: Any, node: vibeir.Expr) -> str:
 
 
 def _print(ctx: Any, node: vibeir.Expr) -> str:
-    args = ", ".join(expr(ctx, a) for a in (node.args or []))
-    return "Console.WriteLine(%s)" % args
+    parts: List[str] = []
+    for arg in (node.args or []):
+        text = expr(ctx, arg)
+        if _is_list_print_arg(ctx, arg):
+            text = "VibePrint.Format(%s)" % text
+        parts.append(text)
+    return "Console.WriteLine(%s)" % ", ".join(parts)
 
 
 def _legacy_kwarg(node: Optional[vibeir.Expr]) -> Optional[tuple]:
@@ -934,12 +1231,21 @@ def _new(ctx: Any, node: vibeir.Expr) -> str:
     c = _context(ctx)
     container = str(node.value or "").lower()
     hint = getattr(c, "expected_vtype", None) if c else None
-    if node.vtype is not None:
-        type_name = _cs_type(node.vtype)
-    elif container in ("list", "tuple", "set", "dict") and hint is not None and _canon(hint) == container:
-        type_name = _cs_type(hint)
+    type_vtype = node.vtype
+    if (type_vtype is None and container in ("list", "tuple", "set", "dict")
+            and hint is not None and _canon(hint) == container):
+        type_vtype = hint
+    if type_vtype is None:
+        # The frontends rarely annotate list literals.  Infer the element type
+        # from the initializer so `x % 2` in a comprehension (or `i + n` in a
+        # loop) sees `int` instead of `object`.
+        inferred = _infer_vtype(ctx, node)
+        if inferred is not None and _canon(inferred) == container:
+            type_vtype = inferred
+    if type_vtype is not None:
+        type_name = _cs_type(type_vtype, ctx=c)
     else:
-        type_name = _cs_type(vibeir.parse_type(str(node.value or "object")))
+        type_name = _cs_type(vibeir.parse_type(str(node.value or "object")), ctx=c)
 
     args = node.args or []
     if container == "dict" and args:

@@ -356,11 +356,34 @@ def _emit_index(em: Any, e: Expr) -> str:
     return "%s[%s]" % (em.expr(e.target), idx)
 
 
+# Canonical type names whose ``new`` nodes are collection *literals* rather
+# than ordinary constructor calls.  ``parse_type`` normalises the spelling
+# (Vec/Array/Slice -> list, Map/HashMap -> dict, ...), so checking the
+# canonical name covers every frontend spelling.  These must be emitted as
+# native Python literals: ``list[Any](1, 2)`` is a call to a generic alias and
+# raises ``TypeError`` at runtime, whereas ``[1, 2]`` is the intended value.
+_LIST_TYPES = frozenset(("list",))
+_DICT_TYPES = frozenset(("dict",))
+_SET_TYPES = frozenset(("set", "hashset"))
+_TUPLE_TYPES = frozenset(("tuple",))
+
+
 def _emit_new(em: Any, e: Expr) -> str:
-    vtype = vibeir.parse_type(str(e.value))
+    vtype = _canonical(vibeir.parse_type(str(e.value)))
+    args = [em.expr(a) for a in e.args or []]
+    canonical = (vtype.name or "").lower() if vtype else str(e.value or "").strip().lower()
+    if canonical in _LIST_TYPES:
+        return "[" + ", ".join(args) + "]"
+    if canonical in _DICT_TYPES:
+        return "{" + ", ".join(args) + "}"
+    if canonical in _SET_TYPES:
+        # ``{}`` is an empty dict in Python, so an empty set needs the call.
+        return "{" + ", ".join(args) + "}" if args else "set()"
+    if canonical in _TUPLE_TYPES:
+        # A one-element tuple needs its trailing comma to stay a tuple.
+        return "(" + args[0] + ",)" if len(args) == 1 else "(" + ", ".join(args) + ")"
     cls = _type(vtype) if vtype else _name(e.value)
-    args = ", ".join(em.expr(a) for a in e.args or [])
-    return "%s(%s)" % (cls, args)
+    return "%s(%s)" % (cls, ", ".join(args))
 
 
 def _emit_cast(em: Any, e: Expr) -> str:

@@ -75,6 +75,9 @@ class EmitContext:
     functions: Dict[str, List[Any]] = field(default_factory=dict)  # name -> params
     renames: Dict[str, str] = field(default_factory=dict)        # ident renaming
     class_names: Set[str] = field(default_factory=set)           # known C++ classes
+    # Classes that actually expose a generated ``to_string()`` (Python __str__).
+    # Used so printing/f-string interpolation never calls a missing member.
+    stringify_classes: Set[str] = field(default_factory=set)
     expected_type: str = ""                    # hint for container literals
     # Phase 2 duck typing: param name -> constrained template parameter name.
     duck_params: Dict[str, str] = field(default_factory=dict)

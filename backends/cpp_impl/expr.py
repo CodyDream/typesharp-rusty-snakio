@@ -69,11 +69,38 @@ def _is_print(expr: Optional[vibeir.Expr]) -> bool:
     )
 
 
+def _stringify_classes(ctx: Optional[EmitContext]) -> set:
+    """Class names known to expose a generated ``to_string()`` member."""
+    if ctx is None:
+        return set()
+    known = getattr(ctx, "stringify_classes", None)
+    if known:
+        return set(known)
+    # Older/standalone contexts may only carry the full class-name table.
+    # Fall back to it so direct helper calls keep their previous behaviour.
+    return set(getattr(ctx, "class_names", None) or ())
+
+
+def _print_arg(expr: vibeir.Expr, ctx: Optional[EmitContext] = None) -> str:
+    """Render one print() argument so it streams in a Python-like form.
+
+    Integers, strings and containers stream natively (``std::vector`` gets a
+    Python-style ``[a, b]`` operator<< injected at file top by
+    :mod:`backends.cpp_impl.emit`).  Class instances with a Python ``__str__``
+    expose a ``to_string()`` member, which is used here just like in f-strings.
+    """
+    text = _emit_expr(expr, ctx)
+    cpp_type = _expr_cpp_type(expr, ctx)
+    if cpp_type and cpp_type in _stringify_classes(ctx):
+        return "%s.to_string()" % text
+    return text
+
+
 def _print_expr(expr: vibeir.Expr, ctx: Optional[EmitContext] = None) -> str:
     """Render ``call(ident('print'), args)`` as a cout insertion chain."""
     parts = ["std::cout"]
     for arg in expr.args or []:
-        parts.append(_emit_expr(arg, ctx))
+        parts.append(_print_arg(arg, ctx))
     parts.append("std::endl")
     return " << ".join(parts)
 
@@ -213,7 +240,7 @@ def _stringify_expr(expr: Optional[vibeir.Expr],
         return "std::string(%s)" % text
     if _expr_is_numeric(expr, ctx):
         return "std::to_string(%s)" % text
-    if kind_type and ctx and kind_type in (ctx.class_names or set()):
+    if kind_type and kind_type in _stringify_classes(ctx):
         return "%s.to_string()" % text
     return text
 
@@ -429,7 +456,7 @@ def _emit_comprehension(expr: vibeir.Expr, ctx=None) -> str:
     lines = ["([](auto&& __range) {"]
     if data.get("generator"):
         lines.append("%sint __total = 0;" % i1)
-        lines.append("%sfor (auto %s : __range) {" % (i1, var))
+        lines.append("%sfor (auto&& %s : __range) {" % (i1, var))
         if condition is not None:
             lines.append("%sif (%s) {" % (i2, _emit_expr(condition, ctx)))
             lines.append("%s__total += %s;" % (i3, element))
@@ -443,7 +470,7 @@ def _emit_comprehension(expr: vibeir.Expr, ctx=None) -> str:
         if elem_type == "auto":
             elem_type = "std::string"
         lines.append("%sstd::vector<%s> __result;" % (i1, elem_type))
-        lines.append("%sfor (auto %s : __range) {" % (i1, var))
+        lines.append("%sfor (auto&& %s : __range) {" % (i1, var))
         if condition is not None:
             lines.append("%sif (%s) {" % (i2, _emit_expr(condition, ctx)))
             lines.append("%s__result.push_back(%s);" % (i3, element))

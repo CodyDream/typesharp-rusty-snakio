@@ -22,6 +22,29 @@ from .expr import _is_print
 from .stmt import _stmts_have_print
 
 
+# Python-style stream insertion for std::vector.  Injected only when a module
+# actually uses a vector *and* prints something, so hello-world output stays
+# byte-for-byte unchanged.  ``std::cout << values`` then renders as
+# ``[1, 2, 3]`` instead of failing to compile (there is no standard operator<<
+# for std::vector).  The loop is a plain range-for so nested vectors and any
+# element type with a working operator<< are handled too.
+_VECTOR_PRINT_HELPER = [
+    "// Python-style rendering of std::vector values, e.g. [1, 2, 3].",
+    "template <typename T>",
+    "std::ostream& operator<<(std::ostream& os, const std::vector<T>& values) {",
+    "    os << \"[\";",
+    "    bool first = true;",
+    "    for (const auto& value : values) {",
+    "        if (!first) os << \", \";",
+    "        first = false;",
+    "        os << value;",
+    "    }",
+    "    os << \"]\";",
+    "    return os;",
+    "}",
+]
+
+
 # Top-level names of Python standard-library modules that are never valid C++
 # include paths.  The Python frontend records ``from typing import Protocol``
 # as the import path ``typing.Protocol``; passing that straight to
@@ -165,6 +188,16 @@ def emit(module: vibeir.Module) -> str:
         add_include("string")
     if any(e.kind == "comprehension" for e in exprs):
         add_include("vector")
+    # A list/dict literal is a ``new`` expression, not a VType annotation and
+    # not a comprehension.  Without this check a bare ``[1, 2, 3]`` (for-loop
+    # iterable, empty local list, ...) emits std::vector<> with no <vector>,
+    # which MSVC reports as C2039 / C3531 / C2143.
+    if any(e.kind == "new" and str(e.value or "").lower() == "list"
+           for e in exprs):
+        add_include("vector")
+    if any(e.kind == "new" and str(e.value or "").lower() == "dict"
+           for e in exprs):
+        add_include("map")
     if any(e.kind == "builtin" and e.value in
            ("sorted", "sort", "remove", "reverse", "count", "index", "find")
            for e in exprs):
@@ -205,6 +238,17 @@ def emit(module: vibeir.Module) -> str:
     if has_print:
         add_include("iostream")
 
+    # A module that builds vectors and prints needs the stream helper below.
+    uses_vector = "#include <vector>" in seen_includes
+    needs_vector_print = uses_vector and has_print
+
+    # Classes with a Python __str__ get a generated to_string() member; record
+    # them so print()/f-strings never try to stream a bare class object.
+    stringify_classes = {
+        td.name for td in module.types or []
+        if any(getattr(m, "is_stringify", False) for m in td.methods or [])
+    }
+
     # Module-wide name tables used for positional keyword-argument mapping.
     functions: Dict[str, list] = {}
     method_returns: Dict[str, str] = {}
@@ -239,6 +283,7 @@ def emit(module: vibeir.Module) -> str:
         class_names={td.name for td in module.types or []},
         protocol_names={td.name for td in module.types or []
                         if td.kind == "protocol"},
+        stringify_classes=stringify_classes,
         method_returns=method_returns,
         function_returns=function_returns,
     )
@@ -254,6 +299,10 @@ def emit(module: vibeir.Module) -> str:
     for inc in includes:
         lines.append(inc)
     if includes:
+        lines.append("")
+
+    if needs_vector_print:
+        lines.extend(_VECTOR_PRINT_HELPER)
         lines.append("")
 
     for td in module.types or []:

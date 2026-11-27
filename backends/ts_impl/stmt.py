@@ -127,6 +127,7 @@ class StmtMixin:
         child.receiver = getattr(self, "receiver", "")
         child.class_names = getattr(self, "class_names", set())
         child.protocol_members_map = getattr(self, "protocol_members_map", {})
+        child.print_types = getattr(self, "print_types", None)
         child.stmts(body or [], indent)
         return child.lines
 
