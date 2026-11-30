@@ -681,10 +681,16 @@ def _cs_array_elem(elem_vtype: Optional[vibeir.VType], ctx: Any = None) -> str:
 
     Python ``float`` normally widens to ``double``, but a C++ ``float`` array
     must stay ``float[]``: ``__m256`` holds 8 float lanes and the kernel loop
-    widths (``i + 8 <= n``) are computed for that lane count.
+    widths (``i + 8 <= n``) are computed for that lane count.  The canonical
+    name alone cannot tell them apart (C++ ``double`` also canon-icalises to
+    ``float``), so the preserved source spelling decides.
     """
-    if elem_vtype is not None and _canon(elem_vtype) == "float":
-        return "float"
+    if elem_vtype is not None:
+        original = str(getattr(elem_vtype, "original", "") or "").strip()
+        core = original.rstrip("*& ").strip()
+        words = core.split()
+        if words and words[-1].lower() == "float":
+            return "float"
     return _cs_type(elem_vtype, ctx=ctx)
 
 
@@ -741,8 +747,10 @@ def _cs_type_raw(vtype: Optional[vibeir.VType], fallback: str = "object",
     # A C++ pointer parameter (`const double* p`) is an array in C#.
     original = str(getattr(vtype, "original", "") or "")
     if "*" in original and name in _CS_BUILTINS and name not in ("void", "str"):
-        # float stays float so SIMD lane counts match the source kernel.
-        return _cs_array_elem(vibeir.VType(name=name, original=original), ctx=ctx) + "[]"
+        # float stays float so SIMD lane counts match the source kernel; the
+        # pointer markers are stripped first so this rule cannot re-enter.
+        elem_vt = vibeir.VType(name=name, original=re.sub(r"[\*&]", "", original))
+        return _cs_array_elem(elem_vt, ctx=ctx) + "[]"
     if name in ("optional", "nullable"):
         # Python's ``Optional[T]`` has no C# namesake.  Reference types are
         # nullable already; value types gain a ``?`` so ``null`` remains valid.
