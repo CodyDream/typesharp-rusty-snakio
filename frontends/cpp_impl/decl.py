@@ -40,9 +40,9 @@ def _split_top_level(text: str, sep: str = ",") -> List[str]:
             quote = c
             buf.append(c)
             continue
-        if c in "([":
+        if c in "([{":
             depth += 1
-        elif c in ")]":
+        elif c in ")]}":
             depth -= 1
         if c == sep and depth == 0:
             parts.append("".join(buf).strip())
@@ -379,6 +379,12 @@ class DeclMixin:
                       visibility: str) -> Optional[vibeir.Function]:
         m = _FUNC_RE.match(code)
         if not m:
+            return None
+        has_body = (self.i + 1 < len(self.segs)
+                    and self.segs[self.i + 1].code.strip() == "{")
+        if not has_body and m.group("ret").lstrip().startswith("std::"):
+            # `std::atomic<int> hits(0);` is a global variable definition the
+            # function regex also matches; leave it to the statement parser.
             return None
         params = _parse_params(m.group("params"))
         fn = vibeir.Function(

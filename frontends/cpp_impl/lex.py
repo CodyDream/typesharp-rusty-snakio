@@ -204,11 +204,95 @@ def _merge_continuations(units: List[Seg]) -> List[Seg]:
     return merged
 
 
+def _protect_init_braces(code: str):
+    """Mask ``= { ... }`` initializer groups so brace expansion keeps them.
+
+    Brace expansion turns every ``{`` / ``}`` into its own segment — correct
+    for blocks, but an array declaration such as ``double a[4] = {1.0, 2.0}``
+    must stay ONE statement.  Braces that directly follow ``=`` are replaced
+    by placeholder characters; ``unmask`` restores them afterwards.
+    Returns ``(masked_code, unmask)``.
+    """
+    out: List[str] = []
+    i, n = 0, len(code)
+    in_str = in_char = esc = False
+    prev = ""
+    while i < n:
+        c = code[i]
+        if in_str or in_char:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif in_str and c == '"':
+                in_str, prev = False, '"'
+            elif in_char and c == "'":
+                in_char, prev = False, "'"
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "'":
+            in_char = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "{" and prev == "=":
+            # An initializer group: mask every brace up to the matching close.
+            depth, j, buf = 0, i, []
+            while j < n:
+                cj = code[j]
+                if cj in ('"', "'"):
+                    q = cj
+                    buf.append(cj)
+                    j += 1
+                    while j < n:
+                        buf.append(code[j])
+                        if code[j] == "\\":
+                            j += 2
+                            continue
+                        if code[j] == q:
+                            break
+                        j += 1
+                    j += 1
+                    continue
+                if cj == "{":
+                    depth += 1
+                    buf.append("\x01")
+                elif cj == "}":
+                    depth -= 1
+                    buf.append("\x02")
+                    if depth == 0:
+                        j += 1
+                        break
+                else:
+                    buf.append(cj)
+                j += 1
+            out.append("".join(buf))
+            i = j
+            prev = "}"
+            continue
+        out.append(c)
+        if not c.isspace():
+            prev = c
+        i += 1
+
+    def unmask(text: str) -> str:
+        return text.replace("\x01", "{").replace("\x02", "}")
+
+    return "".join(out), unmask
+
+
 def _expand_braces(line: Seg) -> List[Seg]:
     """Turn braces into their own segments so block parsing is depth driven."""
     code = line.code
     if not code:
         return [Seg("", line.raw, line.no, list(line.comments))]
+    code, unmask = _protect_init_braces(code)
 
     pieces: List[tuple[str, str]] = []
     buf: List[str] = []
@@ -259,7 +343,8 @@ def _expand_braces(line: Seg) -> List[Seg]:
         comments = list(line.comments) if idx == len(pieces) - 1 else []
         if text == ";":  # stray semicolon after a class / block
             continue
-        result.append(Seg(text, text, line.no, comments))
+        restored = unmask(text)
+        result.append(Seg(restored, restored, line.no, comments))
     if not result:
         result.append(Seg("", line.raw, line.no, list(line.comments)))
     # keep comments alive even if the semicolon was the only last segment
