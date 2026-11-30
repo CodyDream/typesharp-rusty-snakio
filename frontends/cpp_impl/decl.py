@@ -161,6 +161,26 @@ def _parse_declarators(code: str) -> Optional[List[vibeir.Stmt]]:
         if not m:
             continue
         name, rest = m.group("name"), m.group("rest").strip()
+        array = _ARRAY_DECL_RE.match(rest)
+        if array is not None:
+            size = int(array.group("size"))
+            init_text = (array.group("init") or "").strip()
+            expr_node: Optional[vibeir.Expr] = None
+            if init_text:
+                inner = init_text.strip()
+                if inner.startswith("{") and inner.endswith("}"):
+                    inner = inner[1:-1].strip()
+                    args = [parse_expr(a) for a in _split_top_level(inner)] \
+                        if inner else []
+                    expr_node = vibeir.Expr("new", value="fixedarray", args=args)
+                else:
+                    expr_node = parse_expr(inner)
+            array_vt = vibeir.VType(name="fixedarray",
+                                    original="%s[%d]" % (type_spelling, size),
+                                    args=[vt])
+            stmts.append(vibeir.Stmt("var", name=name, vtype=array_vt,
+                                     expr=expr_node, mutable=mutable, raw=code))
+            continue
         expr: Optional[vibeir.Expr] = None
         if rest.startswith("="):
             expr = parse_expr(rest[1:].strip())
@@ -174,6 +194,11 @@ def _parse_declarators(code: str) -> Optional[List[vibeir.Stmt]]:
 
 
 _PARAM_SPLIT_RE = re.compile(r"^(?P<type>.+?)[\s\*&]+(?P<name>[A-Za-z_]\w*)\s*(?:=.*)?$")
+
+# `double lanes[4] = {0.0, 0.0}` — fixed-size C array declarator.  The size and
+# element spelling travel on the VType (name "fixedarray") so backends can emit
+# a real fixed-size array (`double[4]` in C#) instead of losing the size.
+_ARRAY_DECL_RE = re.compile(r"^\[(?P<size>\d+)\]\s*(?:=\s*(?P<init>.+))?$", re.S)
 
 
 def _parse_params(text: str) -> List[vibeir.Param]:
@@ -360,6 +385,9 @@ class DeclMixin:
             name=m.group("name"), params=params,
             return_type=_convert_type(m.group("ret")),
             comments=list(comments), visibility=visibility)
+        # A C++ `main` is the program entry point; backends use the flag to
+        # generate a real entry point (C# `Main`) instead of a dead function.
+        fn.is_entry = m.group("name") == "main"
         self.i += 1
         body_items: List[object] = []
         if self.i < len(self.segs) and self.segs[self.i].code.strip() == "{":

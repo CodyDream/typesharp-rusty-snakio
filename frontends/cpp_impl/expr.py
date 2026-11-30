@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 import vibeir
 
+from . import simd
 from .types import _convert_type, _is_type_spelling
 
 
@@ -292,4 +293,4 @@ class _ExprParser:
 
 def parse_expr(text: str) -> vibeir.Expr:
     """Parse a small C++ expression into VibeIR."""
-    return _ExprParser(text).parse()
+    return simd.normalize_simd(_ExprParser(text).parse())

@@ -34,7 +34,7 @@ _TYPE_START_RE = re.compile(
     r"unsigned|signed|short|long|void|bool|char|wchar_t|int|float|double|auto)\b"
 )
 _CUSTOM_TYPE_RE = re.compile(
-    r"^(?:[A-Z][A-Za-z0-9_]*|std::[A-Za-z_]\w*)(?:\s*<.*>)?[\*&]*$")
+    r"^(?:[A-Z][A-Za-z0-9_]*|__m\d+\w*|std::[A-Za-z_]\w*)(?:\s*<.*>)?[\*&]*$")
 
 
 def _is_type_spelling(text: str) -> bool:
