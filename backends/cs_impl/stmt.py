@@ -5,6 +5,7 @@ Statements are dispatched through :data:`STMT_HANDLERS`, keyed by
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 import vibeir
@@ -12,6 +13,7 @@ import vibeir
 from .expr import (
     _after,
     _before,
+    _canon,
     _comment_lines,
     _context,
     _cs_name,
@@ -50,19 +52,53 @@ def _emit_expr(ctx: Any, node: Optional[vibeir.Expr],
 
 def _var(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     ind = _indent(level)
+    c = _context(ctx)
+    vtype = node.vtype
+    vcanon = _canon(vtype) if vtype is not None else ""
+    name = _cs_name(node.name)
+    # C++ `std::thread t(worker, args...)` starts the thread on construction;
+    # C# needs an explicit Start() call, so emit the declaration plus Start.
+    if vcanon == "thread" and node.expr is not None:
+        if c is not None:
+            c.vars[node.name] = vtype
+        return ["%svar %s = %s;%s" % (
+            ind, name, _emit_expr(ctx, node.expr, vtype), suffix,
+        ), "%s%s.Start();%s" % (ind, name, suffix)]
+    # Fixed-size C arrays keep their size: double a[4] -> double[] a = new double[4].
+    if vcanon == "fixedarray":
+        elem_vtype = (vtype.args or [None])[0] if vtype.args else None
+        elem = _cs_type(elem_vtype, ctx=c) if elem_vtype is not None else "object"
+        size = ""
+        match = re.search(r"\[(\d+)\]\s*$", str(getattr(vtype, "original", "") or ""))
+        if match:
+            size = match.group(1)
+        values = ""
+        if node.expr is not None and node.expr.kind == "new":
+            if not size:
+                size = str(len(node.expr.args or []))
+            if node.expr.args:
+                values = " { %s }" % ", ".join(expr(ctx, a) for a in node.expr.args)
+        rhs = "new %s[%s]%s" % (elem, size or "0", values)
+        if c is not None:
+            c.vars[node.name] = vtype
+        return ["%s%s[] %s = %s;%s" % (ind, elem, name, rhs, suffix)]
     spelling = (_cs_type(node.vtype, fallback="var", ctx=_context(ctx))
                 if node.vtype is not None else "var")
-    name = _cs_name(node.name)
+    if vcanon.startswith("__m"):
+        # Intrinsic vectors must adopt the element width of the arrays they
+        # load from; `var` lets the compiler infer it from the assignment.
+        spelling = "var"
     note = ""
     if (node.vtype is not None
             and str(getattr(node.vtype, "kind", "nominal") or "nominal").lower() == "dynamic"):
         note = " // dynamic"
-    c = _context(ctx)
     if node.expr is not None:
         if c is not None and node.vtype is None:
             # Remember inferred local types so later expressions (e.g. a
             # comprehension over a list literal) can narrow their elements.
             c.vars[node.name] = _infer_vtype(c, node.expr)
+        elif c is not None:
+            c.vars[node.name] = node.vtype
         return ["%s%s %s = %s;%s%s" % (
             ind, spelling, name, _emit_expr(ctx, node.expr, node.vtype), suffix, note,
         )]
@@ -89,6 +125,16 @@ def _expr_stmt(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str
 
 def _return(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     ind = _indent(level)
+    c = _context(ctx)
+    value = getattr(node, "expr", None)
+    if (c is not None and getattr(c, "current_fn", None) is not None
+            and getattr(c.current_fn, "is_entry", False)
+            and value is not None and value.kind == "literal"
+            and isinstance(value.value, int)
+            and not isinstance(value.value, bool)):
+        # C++ `main` returns an exit code; the generated C# `void Main`
+        # cannot, so a plain (zero) return becomes `return;`.
+        return ["%sreturn;%s" % (ind, suffix)]
     if node.expr is None:
         return ["%sreturn;%s" % (ind, suffix)]
     return ["%sreturn %s;%s" % (ind, expr(ctx, node.expr), suffix)]
@@ -114,8 +160,89 @@ def _if(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     return lines
 
 
+# C++ integer/float type spellings that differ from C# in a for-init clause.
+_CS_FOR_TYPE_MAP = [
+    ("unsigned long long", "ulong"), ("unsigned long", "uint"),
+    ("unsigned int", "uint"), ("unsigned short", "ushort"),
+    ("unsigned char", "byte"), ("signed char", "sbyte"),
+    ("long long", "long"), ("unsigned", "uint"), ("signed", "int"),
+    ("size_t", "long"), ("ssize_t", "long"), ("uint64_t", "ulong"),
+    ("int64_t", "long"), ("uint32_t", "uint"), ("int32_t", "int"),
+    ("uint16_t", "ushort"), ("int16_t", "short"), ("uint8_t", "byte"),
+    ("int8_t", "sbyte"), ("auto", "var"), ("short", "short"),
+    ("long", "long"), ("char", "char"), ("bool", "bool"),
+    ("int", "int"), ("double", "double"), ("float", "float"),
+]
+
+
+def _translate_for_init(text: str) -> str:
+    """Map a C-style for-init (`int i = 0`) to its C# spelling."""
+    t = text.strip()
+    if not t:
+        return ""
+    for cpp, cs in _CS_FOR_TYPE_MAP:
+        t = re.sub(r"\b%s\b" % re.escape(cpp), cs, t)
+    return t
+
+
+def _split_for_header(header: str) -> List[str]:
+    """Split a C-style for header on top-level semicolons."""
+    parts, buf = [], []
+    depth = 0
+    for ch in header:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        if ch == ";" and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _cstyle_for(ctx: Any, node: vibeir.Stmt, header: str,
+                level: int, suffix: str) -> List[str]:
+    """Render a C-style for header (`int i = 0; i < n; ++i`) as C# for."""
+    ind = _indent(level)
+    parts = [p.strip() for p in _split_for_header(header)]
+    while len(parts) < 3:
+        parts.append("")
+    init, cond, update = parts[0], parts[1], parts[2]
+    loop_var = ""
+    m = re.match(r"^(?:[\w:]+\s+)*([A-Za-z_]\w*)\s*(?:=|,|\[|$)", init)
+    if m:
+        loop_var = m.group(1)
+    c = _context(ctx)
+    saved = c.vars.get(loop_var, _MISSING) if (c is not None and loop_var) else _MISSING
+    if c is not None and loop_var:
+        c.vars[loop_var] = None
+    try:
+        lines = ["%sfor (%s; %s; %s)%s" % (
+            ind, _translate_for_init(init), cond, update, suffix,
+        ), "%s{" % ind]
+        lines.extend(block(ctx, node.body, level + 1))
+    finally:
+        if c is not None and loop_var:
+            if saved is _MISSING:
+                c.vars.pop(loop_var, None)
+            else:
+                c.vars[loop_var] = saved
+    lines.append("%s}" % ind)
+    return lines
+
+
 def _for(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     ind = _indent(level)
+    raw_header = ""
+    if node.expr is not None and getattr(node.expr, "kind", "") == "raw":
+        raw_header = str(getattr(node.expr, "raw", "") or "").strip()
+    # The C++ frontend keeps a complete C-style header verbatim in a raw
+    # expression; translate it into a real C# for statement.
+    if raw_header.count(";") >= 2:
+        return _cstyle_for(ctx, node, raw_header, level, suffix)
     loop_var = str(node.name or "")
     lines = ["%sforeach (var %s in %s)%s" % (
         ind, _cs_name(loop_var), expr(ctx, node.expr), suffix,

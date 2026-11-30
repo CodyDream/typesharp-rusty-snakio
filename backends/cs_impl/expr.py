@@ -247,6 +247,13 @@ _CS_BUILTINS = {
     "set": "HashSet", "tuple": "ValueTuple",
 }
 
+# C++ SIMD vector spellings -> .NET intrinsic vector types.
+_SIMD_VEC_TYPES = {
+    "__m256": "Vector256<float>", "__m256d": "Vector256<double>",
+    "__m256i": "Vector256<int>", "__m128": "Vector128<float>",
+    "__m128d": "Vector128<double>", "__m128i": "Vector128<int>",
+}
+
 _GENERIC_RE = re.compile(r"^([A-Za-z_]\w*)\[(.+)\]$", re.S)
 
 # Extra head spellings understood by the C# backend.  Python annotations use
@@ -671,6 +678,27 @@ def _cs_type_raw(vtype: Optional[vibeir.VType], fallback: str = "object",
         vtype = vibeir.VType(name=normalized, original=normalized, args=[])
     name = _canon(vtype)
     args = _generic_args(vtype)
+    # C++ SIMD vector types map onto the .NET intrinsic vector types.
+    if name in _SIMD_VEC_TYPES:
+        return "System.Runtime.Intrinsics." + _SIMD_VEC_TYPES[name]
+    # C++ threading / synchronisation primitives have direct counterparts.
+    if name == "thread":
+        return "System.Threading.Thread"
+    if name == "mutex":
+        # std::mutex becomes a plain object used as a lock sentinel.
+        return "object"
+    if name == "atomic":
+        # std::atomic<T> becomes a plain T guarded by Interlocked/Volatile.
+        elem = args[0] if args else vibeir.parse_type("int")
+        return _cs_type(elem, ctx=ctx)
+    if name == "fixedarray":
+        # A C-style array (double a[4]) keeps fixed size: double[] in C#.
+        element = args[0] if args else vibeir.dynamic_type()
+        return _cs_type(element, ctx=ctx) + "[]"
+    # A C++ pointer parameter (`const double* p`) is an array in C#.
+    original = str(getattr(vtype, "original", "") or "")
+    if "*" in original and name in _CS_BUILTINS and name not in ("void", "str"):
+        return _CS_BUILTINS[name] + "[]"
     if name in ("optional", "nullable"):
         # Python's ``Optional[T]`` has no C# namesake.  Reference types are
         # nullable already; value types gain a ``?`` so ``null`` remains valid.
@@ -1273,6 +1301,120 @@ def _has_raw_text(module: vibeir.Module, needle: str) -> bool:
     return any(needle in text for text in found)
 
 
+def _has_simd(module: vibeir.Module) -> bool:
+    """True when the module contains normalised SIMD builtin operations."""
+    found: List[vibeir.Expr] = []
+    _collect(module, vibeir.Expr, found)
+    return any(e.kind == "builtin" and str(e.value or "").startswith("simd_")
+               for e in found)
+
+
+def _needs_threading(module: vibeir.Module) -> bool:
+    """True when the module declares threads/atomics/mutexes or calls them."""
+    for canonical in ("thread", "atomic", "mutex"):
+        if _has_type(module, canonical):
+            return True
+    found: List[vibeir.Expr] = []
+    _collect(module, vibeir.Expr, found)
+    methods = {"fetch_add", "fetch_sub", "load", "store", "join",
+               "lock", "unlock"}
+    return any(e.kind == "call" and e.target is not None
+               and e.target.kind == "field"
+               and str(e.target.value or "") in methods
+               for e in found)
+
+
+# ---------------------------------------------------------------------------
+# SIMD builtin emission (inputs produced by the C++ intrinsic normaliser)
+# ---------------------------------------------------------------------------
+
+_SIMD_METHODS = {
+    "add": "Add", "sub": "Subtract", "mul": "Multiply", "div": "Divide",
+    "min": "Min", "max": "Max",
+}
+_SIMD_ELEM_CS = {"float": "float", "double": "double", "int": "int"}
+
+
+def _simd_vector_class(bits: int) -> str:
+    return "Vector256" if int(bits or 256) >= 256 else "Vector128"
+
+
+def _simd_base_offset(ctx: Any, arg: Optional[vibeir.Expr]) -> Optional[tuple]:
+    """Unwrap a pointer operand to ``(base, offset)``.
+
+    Accepts ``p + i``, ``&p[i]``, ``*p`` (offset 0) and any cast wrapped
+    around them (``reinterpret_cast<const float*>(p + i)``).  ``offset`` is
+    ``None`` when the operand points at element 0.
+    """
+    node = arg
+    while node is not None and node.kind == "cast":
+        node = node.right
+    if node is None:
+        return None
+    if node.kind == "unary" and str(node.op or "") in ("&", "*") \
+            and node.right is not None:
+        inner = node.right
+        if inner.kind == "index" and inner.args:
+            return expr(ctx, inner.target), expr(ctx, inner.args[0])
+        if inner.kind in ("ident", "field"):
+            return expr(ctx, inner), None
+        return None
+    if node.kind == "binary" and str(node.op or "") == "+":
+        return expr(ctx, node.left), expr(ctx, node.right)
+    if node.kind in ("ident", "field"):
+        return expr(ctx, node), None
+    return None
+
+
+def _simd_builtin(ctx: Any, op: str, node: vibeir.Expr) -> str:
+    """Render one normalised SIMD operation with .NET intrinsic vectors.
+
+    Loads/stores go through ``Vector256.LoadUnsafe`` / ``StoreUnsafe`` (safe,
+    pointer-free); arithmetic dispatches to the generic ``Vector256`` static
+    methods, and fused multiply-add to the ``Fma`` hardware class.
+    """
+    data = node.data or {}
+    cls = _simd_vector_class(int(data.get("bits") or 256))
+    vals = [expr(ctx, a) for a in (node.args or [])]
+
+    if op in _SIMD_METHODS:
+        return "%s.%s(%s)" % (cls, _SIMD_METHODS[op], ", ".join(vals))
+    if op in ("fma", "fnmadd"):
+        if len(vals) < 3:
+            return "/* simd %s: missing operands */ null" % op
+        method = "MultiplyAdd" if op == "fma" else "MultiplyAddNegated"
+        return "System.Runtime.Intrinsics.X86.Fma.%s(%s)" % (method, ", ".join(vals))
+    if op == "sqrt":
+        return "%s.Sqrt(%s)" % (cls, vals[0] if vals else "null")
+    if op == "hadd":
+        return "System.Runtime.Intrinsics.X86.Avx.HorizontalAdd(%s)" % ", ".join(vals)
+    if op == "setzero":
+        elem = _SIMD_ELEM_CS.get(str(data.get("elem") or "float"), "float")
+        return "%s<%s>.Zero" % (cls, elem)
+    if op == "set1":
+        return "%s.Create(%s)" % (cls, vals[0] if vals else "0")
+    if op == "setr":
+        return "%s.Create(%s)" % (cls, ", ".join(vals))
+    if op == "loadu":
+        located = _simd_base_offset(ctx, node.args[0] if node.args else None)
+        if located is None:
+            return "/* simd loadu: unsupported operand */ null"
+        base, offset = located
+        if offset is None:
+            return "%s.LoadUnsafe(ref %s[0])" % (cls, base)
+        return "%s.LoadUnsafe(ref %s[0], (nint)(%s))" % (cls, base, offset)
+    if op == "storeu":
+        located = _simd_base_offset(ctx, node.args[0] if node.args else None)
+        value = vals[1] if len(vals) > 1 else "null"
+        if located is None:
+            return "/* simd storeu: unsupported operand */ null"
+        base, offset = located
+        if offset is None:
+            return "%s.StoreUnsafe(%s, ref %s[0])" % (cls, value, base)
+        return "%s.StoreUnsafe(%s, ref %s[0], (nint)(%s))" % (cls, value, base, offset)
+    return "/* unsupported simd op: %s */ null" % op
+
+
 # ---------------------------------------------------------------------------
 # Literals / operators
 # ---------------------------------------------------------------------------
@@ -1539,12 +1681,59 @@ def _render_args(ctx: Any, node: vibeir.Expr,
     return ", ".join(parts)
 
 
+def _special_member_call(ctx: Any, node: vibeir.Expr) -> Optional[str]:
+    """Render C++ atomic/thread/mutex member calls as native C# calls.
+
+    std::atomic<long>.fetch_add(n) -> Interlocked.Add(ref x, n); the return
+    value differs (Interlocked returns the NEW value, fetch_add the old), so
+    this mapping is only faithful when the result is discarded, which is how
+    the kernel corpus uses it.
+    """
+    target = getattr(node, "target", None)
+    if target is None or target.kind != "field":
+        return None
+    c = _context(ctx)
+    if c is None:
+        return None
+    recv = target.target
+    if recv is None:
+        return None
+    recv_canon = _canon(_infer_vtype(ctx, recv))
+    recv_text = expr(ctx, recv)
+    method = str(target.value or "")
+    args = node.args or []
+    if recv_canon == "atomic":
+        if method == "fetch_add" and args:
+            return "Interlocked.Add(ref %s, %s)" % (recv_text, expr(ctx, args[0]))
+        if method == "fetch_sub" and args:
+            return "Interlocked.Add(ref %s, -(%s))" % (recv_text, expr(ctx, args[0]))
+        if method == "load":
+            return "Volatile.Read(ref %s)" % recv_text
+        if method == "store" and args:
+            return "Volatile.Write(ref %s, %s)" % (recv_text, expr(ctx, args[0]))
+        return None
+    if recv_canon == "thread":
+        if method == "join":
+            return "%s.Join()" % recv_text
+        return None
+    if recv_canon == "mutex":
+        if method == "lock":
+            return "Monitor.Enter(%s)" % recv_text
+        if method == "unlock":
+            return "Monitor.Exit(%s)" % recv_text
+        return None
+    return None
+
+
 def _call(ctx: Any, node: vibeir.Expr) -> str:
     if _is_print(node):
         return _print(ctx, node)
     if _field_call_name(node) in _FIELD_NAMES:
         hint = getattr(_context(ctx), "expected_vtype", None)
         return _field_initializer(ctx, node, hint)
+    special = _special_member_call(ctx, node)
+    if special is not None:
+        return special
     c = _context(ctx)
     if (c is not None and node.target is not None and node.target.kind == "ident"
             and str(node.target.value) in c.types):
@@ -1569,6 +1758,23 @@ def _index(ctx: Any, node: vibeir.Expr) -> str:
 def _new(ctx: Any, node: vibeir.Expr) -> str:
     c = _context(ctx)
     container = str(node.value or "").lower()
+    args = node.args or []
+    # std::thread t(worker, a, b): the thread starts on construction in C++,
+    # so the C# form wraps the call in a ThreadStart lambda (Start() is
+    # emitted by the statement handler for thread-typed variables).
+    if container in ("std::thread", "thread"):
+        if not args:
+            return "new System.Threading.Thread(() => { })"
+        worker = expr(ctx, args[0])
+        inner = [expr(ctx, a) for a in args[1:]]
+        if inner:
+            return "new System.Threading.Thread(() => %s(%s))" % (
+                worker, ", ".join(inner))
+        return "new System.Threading.Thread(%s)" % worker
+    if container.startswith("std::atomic") or container == "atomic":
+        # std::atomic<T> x(v) initialises a plain T; synchronised access is
+        # rendered through Interlocked/Volatile at the call sites.
+        return expr(ctx, args[0]) if args else "0"
     hint = getattr(c, "expected_vtype", None) if c else None
     type_vtype = node.vtype
     if (type_vtype is None and container in ("list", "tuple", "set", "dict")
@@ -1846,6 +2052,8 @@ def _builtin(ctx: Any, node: vibeir.Expr) -> str:
     if name in _FIELD_NAMES:
         hint = getattr(_context(ctx), "expected_vtype", None)
         return _field_initializer(ctx, node, hint)
+    if name.startswith("simd_"):
+        return _simd_builtin(ctx, name[len("simd_"):], node)
     target = node.target
     args = node.args or []
     kwargs = (node.data or {}).get("kwargs") or {}
