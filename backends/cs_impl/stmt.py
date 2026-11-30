@@ -12,9 +12,11 @@ import vibeir
 
 from .expr import (
     _after,
+    _array_elem_text,
     _before,
     _comment_lines,
     _context,
+    _cs_array_elem,
     _cs_name,
     _cs_type,
     _cpp_canon,
@@ -67,7 +69,7 @@ def _var(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     # Fixed-size C arrays keep their size: double a[4] -> double[] a = new double[4].
     if vcanon == "fixedarray":
         elem_vtype = (vtype.args or [None])[0] if vtype.args else None
-        elem = _cs_type(elem_vtype, ctx=c) if elem_vtype is not None else "object"
+        elem = _cs_array_elem(elem_vtype, ctx=c) if elem_vtype is not None else "object"
         size = ""
         match = re.search(r"\[(\d+)\]\s*$", str(getattr(vtype, "original", "") or ""))
         if match:
@@ -77,7 +79,8 @@ def _var(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
             if not size:
                 size = str(len(node.expr.args or []))
             if node.expr.args:
-                values = " { %s }" % ", ".join(expr(ctx, a) for a in node.expr.args)
+                values = " { %s }" % ", ".join(
+                    _array_elem_text(ctx, a, elem_vtype) for a in node.expr.args)
         rhs = "new %s[%s]%s" % (elem, size or "0", values)
         if c is not None:
             c.vars[node.name] = vtype

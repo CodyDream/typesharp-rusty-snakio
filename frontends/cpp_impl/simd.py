@@ -52,7 +52,10 @@ def _normalize(node: vibeir.Expr) -> vibeir.Expr:
         spec = _SIMD_INTRINSICS.get(intrinsic)
         if spec is not None:
             op, elem, bits = spec
-            return vibeir.builtin("simd_" + op, list(node.args or []),
+            # Normalise the arguments too: intrinsics nest, e.g. a load or
+            # add inside a store's operand list.
+            args = [_normalize(a) for a in (node.args or [])]
+            return vibeir.builtin("simd_" + op, args,
                                   intrinsic=intrinsic, elem=elem, bits=bits)
     for field_name in _CHILD_FIELDS:
         child = getattr(node, field_name, None)

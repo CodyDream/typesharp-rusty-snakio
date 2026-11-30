@@ -676,6 +676,30 @@ def _cs_type(vtype: Optional[vibeir.VType], fallback: str = "object",
     return _sanitize_cs_type(_cs_type_raw(vtype, fallback=fallback, ctx=ctx))
 
 
+def _cs_array_elem(elem_vtype: Optional[vibeir.VType], ctx: Any = None) -> str:
+    """C# element spelling for array/buffer elements.
+
+    Python ``float`` normally widens to ``double``, but a C++ ``float`` array
+    must stay ``float[]``: ``__m256`` holds 8 float lanes and the kernel loop
+    widths (``i + 8 <= n``) are computed for that lane count.
+    """
+    if elem_vtype is not None and _canon(elem_vtype) == "float":
+        return "float"
+    return _cs_type(elem_vtype, ctx=ctx)
+
+
+def _array_elem_text(ctx: Any, arg: Optional[vibeir.Expr],
+                     elem_vtype: Optional[vibeir.VType]) -> str:
+    """Render one array-initialiser element, suffixing float literals."""
+    text = expr(ctx, arg)
+    if (elem_vtype is not None and _canon(elem_vtype) == "float"
+            and arg is not None and arg.kind == "literal"
+            and isinstance(arg.value, float)
+            and not isinstance(arg.value, bool)):
+        text += "f"
+    return text
+
+
 def _cs_type_raw(vtype: Optional[vibeir.VType], fallback: str = "object",
                  ctx: Any = None) -> str:
     if vtype is None:
@@ -713,11 +737,12 @@ def _cs_type_raw(vtype: Optional[vibeir.VType], fallback: str = "object",
     if cpp_name == "fixedarray":
         # A C-style array (double a[4]) keeps fixed size: double[] in C#.
         element = args[0] if args else vibeir.dynamic_type()
-        return _cs_type(element, ctx=ctx) + "[]"
+        return _cs_array_elem(element, ctx=ctx) + "[]"
     # A C++ pointer parameter (`const double* p`) is an array in C#.
     original = str(getattr(vtype, "original", "") or "")
     if "*" in original and name in _CS_BUILTINS and name not in ("void", "str"):
-        return _CS_BUILTINS[name] + "[]"
+        # float stays float so SIMD lane counts match the source kernel.
+        return _cs_array_elem(vibeir.VType(name=name, original=original), ctx=ctx) + "[]"
     if name in ("optional", "nullable"):
         # Python's ``Optional[T]`` has no C# namesake.  Reference types are
         # nullable already; value types gain a ``?`` so ``null`` remains valid.
@@ -1421,7 +1446,8 @@ def _simd_builtin(ctx: Any, op: str, node: vibeir.Expr) -> str:
         base, offset = located
         if offset is None:
             return "%s.LoadUnsafe(ref %s[0])" % (cls, base)
-        return "%s.LoadUnsafe(ref %s[0], (nint)(%s))" % (cls, base, offset)
+        # elementOffset is unsigned (nuint) in the .NET LoadUnsafe API.
+        return "%s.LoadUnsafe(ref %s[0], (nuint)(%s))" % (cls, base, offset)
     if op == "storeu":
         located = _simd_base_offset(ctx, node.args[0] if node.args else None)
         value = vals[1] if len(vals) > 1 else "null"
@@ -1430,7 +1456,7 @@ def _simd_builtin(ctx: Any, op: str, node: vibeir.Expr) -> str:
         base, offset = located
         if offset is None:
             return "%s.StoreUnsafe(%s, ref %s[0])" % (cls, value, base)
-        return "%s.StoreUnsafe(%s, ref %s[0], (nint)(%s))" % (cls, value, base, offset)
+        return "%s.StoreUnsafe(%s, ref %s[0], (nuint)(%s))" % (cls, value, base, offset)
     return "/* unsupported simd op: %s */ null" % op
 
 

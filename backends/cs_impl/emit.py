@@ -14,10 +14,12 @@ from . import stmt as _stmt
 from .expr import (
     Context,
     _after,
+    _array_elem_text,
     _before,
     _canon,
     _context,
     _cpp_canon,
+    _cs_array_elem,
     _cs_name,
     _cs_type,
     _emit_with_hint,
@@ -524,11 +526,11 @@ def _typed_static_decl(ctx: Any, name: str, vtype: vibeir.VType,
     cs_name = _cs_name(name)
     if canon == "fixedarray":
         elem_vtype = (vtype.args or [None])[0] if vtype.args else None
-        elem = _cs_type(elem_vtype, ctx=ctx) if elem_vtype is not None else "object"
+        elem = _cs_array_elem(elem_vtype, ctx=ctx) if elem_vtype is not None else "object"
         match = re.search(r"\[(\d+)\]\s*$", str(getattr(vtype, "original", "") or ""))
         values = []
         if init is not None and init.kind == "new":
-            values = [_expr.expr(ctx, a) for a in (init.args or [])]
+            values = [_array_elem_text(ctx, a, elem_vtype) for a in (init.args or [])]
         size = match.group(1) if match else str(len(values))
         if values:
             rhs = "new %s[%s] { %s }" % (elem, size, ", ".join(values))
