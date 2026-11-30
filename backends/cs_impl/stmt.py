@@ -13,11 +13,11 @@ import vibeir
 from .expr import (
     _after,
     _before,
-    _canon,
     _comment_lines,
     _context,
     _cs_name,
     _cs_type,
+    _cpp_canon,
     _field_target_name,
     _indent,
     _infer_vtype,
@@ -54,7 +54,7 @@ def _var(ctx: Any, node: vibeir.Stmt, level: int, suffix: str) -> List[str]:
     ind = _indent(level)
     c = _context(ctx)
     vtype = node.vtype
-    vcanon = _canon(vtype) if vtype is not None else ""
+    vcanon = _cpp_canon(vtype) if vtype is not None else ""
     name = _cs_name(node.name)
     # C++ `std::thread t(worker, args...)` starts the thread on construction;
     # C# needs an explicit Start() call, so emit the declaration plus Start.

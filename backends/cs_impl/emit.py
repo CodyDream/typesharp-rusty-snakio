@@ -16,6 +16,8 @@ from .expr import (
     _after,
     _before,
     _canon,
+    _context,
+    _cpp_canon,
     _cs_name,
     _cs_type,
     _emit_with_hint,
@@ -25,11 +27,13 @@ from .expr import (
     _has_op,
     _has_print,
     _has_raw_text,
+    _has_simd,
     _has_type,
     _has_vtype_kind,
     _infer_vtype,
     _inline_suffix,
     _iter_stmts,
+    _needs_threading,
     _vtype,
     _vtype_from_data,
     _PY_PRINT_HELPER,
@@ -307,11 +311,14 @@ def _collect_constants(module: vibeir.Module) -> List[_Constant]:
     entries = _constant_entries(module)
     assigned = _assigned_names(module)
     entries = [e for e in entries if e[0] not in assigned]
-    if not entries:
+    cpp = str(getattr(module, "source_lang", "") or "") == "cpp"
+    if not entries or cpp:
         known = {e[0] for e in entries}
         # Older frontends keep module-level literal bindings inside a synthetic
         # top-level function that is never called (a library module).  Hoist
-        # them so every generated method can see them.
+        # them so every generated method can see them.  For C++ sources every
+        # namespace-scope variable is a real global (mutex / atomic / array /
+        # typed scalar) and must become a static field workers can reference.
         for fn in (module.functions or []):
             if not getattr(fn, "is_top_level", False):
                 continue
@@ -323,8 +330,13 @@ def _collect_constants(module: vibeir.Module) -> List[_Constant]:
                     name, init, vtype = str(stmt.target.value), stmt.expr, None
                 else:
                     continue
+                cpp_global = (
+                    cpp and vtype is not None
+                    and (init is None or init.kind == "new"
+                         or _simple_literal(init))
+                )
                 if (not name or name in known or name in assigned
-                        or not _simple_literal(init)):
+                        or not (_simple_literal(init) or cpp_global)):
                     continue
                 entries.append((name, vtype, init, list(stmt.comments or [])))
                 known.add(name)
@@ -342,8 +354,9 @@ def _filtered_functions(module: vibeir.Module,
             continue
         kept = []
         for stmt in (fn.body or []):
-            if (stmt.kind == "var" and str(stmt.name) in constant_names
-                    and stmt.expr is not None):
+            # Hoisted constants leave the container regardless of whether they
+            # carry an initialiser (C++ globals like `std::mutex g_lock;` do not).
+            if stmt.kind == "var" and str(stmt.name) in constant_names:
                 continue
             kept.append(stmt)
         if (not any(stmt.kind != "comment" for stmt in kept)
@@ -473,7 +486,7 @@ def _needs_collections(module: vibeir.Module,
     for _name, vtype, init, _comments in constants:
         if vtype is not None and _canon(vtype) in ("list", "dict", "set", "tuple"):
             return True
-        if (init.kind == "new"
+        if (init is not None and init.kind == "new"
                 and str(init.value or "").lower() in ("list", "dict", "set")):
             return True
     return False
@@ -489,6 +502,52 @@ def _literal_fallback(value) -> str:
     if isinstance(value, str):
         return "string"
     return "object"
+
+
+def _is_cpp_global(ctx: Any, vtype: Optional[vibeir.VType]) -> bool:
+    """True for namespace-scope C++ variables: real globals, not Python literals."""
+    c = _context(ctx)
+    module = getattr(c, "module", None) if c is not None else None
+    if module is None or str(getattr(module, "source_lang", "") or "") != "cpp":
+        return False
+    return vtype is not None
+
+
+def _typed_static_decl(ctx: Any, name: str, vtype: vibeir.VType,
+                       init: Optional[vibeir.Expr]) -> str:
+    """Render a C++ global as a real typed static Program field.
+
+    mutex / atomic / fixed-array globals are written by worker functions, so
+    they must be mutable typed members — never `const` nor `readonly dynamic`.
+    """
+    canon = _cpp_canon(vtype)
+    cs_name = _cs_name(name)
+    if canon == "fixedarray":
+        elem_vtype = (vtype.args or [None])[0] if vtype.args else None
+        elem = _cs_type(elem_vtype, ctx=ctx) if elem_vtype is not None else "object"
+        match = re.search(r"\[(\d+)\]\s*$", str(getattr(vtype, "original", "") or ""))
+        values = []
+        if init is not None and init.kind == "new":
+            values = [_expr.expr(ctx, a) for a in (init.args or [])]
+        size = match.group(1) if match else str(len(values))
+        if values:
+            rhs = "new %s[%s] { %s }" % (elem, size, ", ".join(values))
+        else:
+            rhs = "new %s[%s]" % (elem, size)
+        return "public static %s[] %s = %s;" % (elem, cs_name, rhs)
+    if canon == "mutex":
+        return "public static object %s = new object();" % cs_name
+    if canon == "thread":
+        return "public static System.Threading.Thread %s = null;" % cs_name
+    if canon == "atomic":
+        rhs = _expr.expr(ctx, init) if init is not None else "0"
+        return "public static %s %s = %s;" % (_cs_type(vtype, ctx=ctx), cs_name, rhs)
+    if init is not None:
+        rhs = _emit_with_hint(ctx, init, vtype)
+    else:
+        rhs = {"int": "0", "long": "0", "float": "0.0", "double": "0.0",
+               "bool": "false", "str": '""'}.get(canon, "null")
+    return "public static %s %s = %s;" % (_cs_type(vtype, ctx=ctx), cs_name, rhs)
 
 
 def _constant_lines(ctx: "_Context", constants: List[_Constant],
@@ -510,6 +569,12 @@ def _constant_lines(ctx: "_Context", constants: List[_Constant],
                 spelling = "<Python export list>"
             lines.append("    // Python __all__ = %s (export metadata, not a C# member)"
                          % spelling)
+            continue
+        if _is_cpp_global(ctx, vtype):
+            # C++ namespace-scope variables are real globals: emit typed,
+            # mutable static fields instead of the Python dynamic stub.
+            lines.extend(_before(comments, 1))
+            lines.append("    " + _typed_static_decl(ctx, name, vtype, init))
             continue
         if namespaced:
             # A bulk module's constants are Python literals with no C# consumer
@@ -649,6 +714,13 @@ def emit(module: vibeir.Module) -> str:
     # List<T> and Dictionary<K, V> live in System.Collections.Generic.
     if _needs_collections(module, constants):
         add_using("System.Collections.Generic")
+    # AVX/AVX2/FMA intrinsics become System.Runtime.Intrinsics vector ops.
+    if _has_simd(module):
+        add_using("System.Runtime.Intrinsics")
+        add_using("System.Runtime.Intrinsics.X86")
+    # std::thread / std::atomic / std::mutex map onto System.Threading.
+    if _needs_threading(module):
+        add_using("System.Threading")
     python_import_notes: List[str] = []
     for imp in module.imports or []:
         if _is_python_stdlib_import(imp.path):

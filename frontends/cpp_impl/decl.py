@@ -136,6 +136,8 @@ def _find_assignment(text: str) -> Optional[Tuple[int, str]]:
                     if prev in "=!<>+-*/%&|^" or text[i + 1:i + 2] == "=":
                         break
                     return i, op
+                # A compound assignment (+=, <<=, ...) is a real assignment.
+                return i, op
         i += 1
     return None
 
@@ -195,6 +197,12 @@ def _parse_declarators(code: str) -> Optional[List[vibeir.Stmt]]:
 
 _PARAM_SPLIT_RE = re.compile(r"^(?P<type>.+?)[\s\*&]+(?P<name>[A-Za-z_]\w*)\s*(?:=.*)?$")
 
+# Pointer/reference parameters (`const double* data`) must keep the star in
+# the type spelling: the plain splitter would swallow it as a separator and
+# the backend could no longer see that the parameter is an array in C#.
+_POINTER_PARAM_RE = re.compile(
+    r"^(?P<type>.+?[\*&]+)\s*(?P<name>[A-Za-z_]\w*)\s*(?:=.*)?$")
+
 # `double lanes[4] = {0.0, 0.0}` — fixed-size C array declarator.  The size and
 # element spelling travel on the VType (name "fixedarray") so backends can emit
 # a real fixed-size array (`double[4]` in C#) instead of losing the size.
@@ -210,7 +218,7 @@ def _parse_params(text: str) -> List[vibeir.Param]:
         if part in ("...", ""):
             continue
         part = re.sub(r"\s*=\s*.*$", "", part).strip()
-        m = _PARAM_SPLIT_RE.match(part)
+        m = _POINTER_PARAM_RE.match(part) or _PARAM_SPLIT_RE.match(part)
         if m:
             out.append(vibeir.Param(name=m.group("name"),
                                     vtype=_convert_type(m.group("type"))))

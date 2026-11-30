@@ -428,6 +428,12 @@ def function(
     # hundreds of unresolvable references.  Legacy single-file output is left
     # byte-for-byte unchanged.
     bulk_stub = namespaced and not declaration_only
+    if bulk_stub and c is not None:
+        # C++ sources translate their bodies faithfully (SIMD intrinsics and
+        # threading must survive); only Python bulk modules get the stub.
+        module_lang = str(getattr(getattr(c, "module", None), "source_lang", "") or "")
+        if module_lang == "cpp":
+            bulk_stub = False
     head = " ".join(modifiers)
     type_suffix = "<%s>" % ", ".join(type_params) if type_params else ""
     tail = (" " + " ".join(constraints)) if constraints else ""

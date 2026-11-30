@@ -335,6 +335,24 @@ def _canon(vtype: Optional[vibeir.VType]) -> str:
     return canonical
 
 
+def _cpp_canon(vtype: Optional[vibeir.VType]) -> str:
+    """C++-friendly canonical name: no ``std::`` prefix, no template arguments.
+
+    ``_canon`` only strips ``std::`` when the bare name is in a type map, so
+    ``std::thread`` canonically stays ``std::thread``; C++ checks here need
+    the bare head spelling (``thread``, ``atomic``, ``mutex`` ...).
+    """
+    name = _canon(vtype)
+    return name.split("<", 1)[0].replace("std::", "").lower().strip()
+
+
+def _has_cpp_type(module: vibeir.Module, name: str) -> bool:
+    """True when any declared type is canonically *name* (C++ spellings)."""
+    found: List[vibeir.VType] = []
+    _collect(module, vibeir.VType, found)
+    return any(_cpp_canon(vtype) == name for vtype in found)
+
+
 # ---------------------------------------------------------------------------
 # Structural (duck) typing support
 # ---------------------------------------------------------------------------
@@ -677,21 +695,22 @@ def _cs_type_raw(vtype: Optional[vibeir.VType], fallback: str = "object",
     if normalized != raw:
         vtype = vibeir.VType(name=normalized, original=normalized, args=[])
     name = _canon(vtype)
+    cpp_name = _cpp_canon(vtype)
     args = _generic_args(vtype)
     # C++ SIMD vector types map onto the .NET intrinsic vector types.
-    if name in _SIMD_VEC_TYPES:
-        return "System.Runtime.Intrinsics." + _SIMD_VEC_TYPES[name]
+    if cpp_name in _SIMD_VEC_TYPES:
+        return "System.Runtime.Intrinsics." + _SIMD_VEC_TYPES[cpp_name]
     # C++ threading / synchronisation primitives have direct counterparts.
-    if name == "thread":
+    if cpp_name == "thread":
         return "System.Threading.Thread"
-    if name == "mutex":
+    if cpp_name == "mutex":
         # std::mutex becomes a plain object used as a lock sentinel.
         return "object"
-    if name == "atomic":
+    if cpp_name == "atomic":
         # std::atomic<T> becomes a plain T guarded by Interlocked/Volatile.
         elem = args[0] if args else vibeir.parse_type("int")
         return _cs_type(elem, ctx=ctx)
-    if name == "fixedarray":
+    if cpp_name == "fixedarray":
         # A C-style array (double a[4]) keeps fixed size: double[] in C#.
         element = args[0] if args else vibeir.dynamic_type()
         return _cs_type(element, ctx=ctx) + "[]"
@@ -1312,7 +1331,7 @@ def _has_simd(module: vibeir.Module) -> bool:
 def _needs_threading(module: vibeir.Module) -> bool:
     """True when the module declares threads/atomics/mutexes or calls them."""
     for canonical in ("thread", "atomic", "mutex"):
-        if _has_type(module, canonical):
+        if _has_cpp_type(module, canonical):
             return True
     found: List[vibeir.Expr] = []
     _collect(module, vibeir.Expr, found)
@@ -1698,7 +1717,7 @@ def _special_member_call(ctx: Any, node: vibeir.Expr) -> Optional[str]:
     recv = target.target
     if recv is None:
         return None
-    recv_canon = _canon(_infer_vtype(ctx, recv))
+    recv_canon = _cpp_canon(_infer_vtype(ctx, recv))
     recv_text = expr(ctx, recv)
     method = str(target.value or "")
     args = node.args or []
