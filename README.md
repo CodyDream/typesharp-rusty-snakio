@@ -53,7 +53,8 @@ rust_code = transpile('print("Hello, World!")', "python", "rust")
 | `demo.py` | Python hello world translated to all five languages |
 | `demo_duck.py` | Duck-typing example translated to all five languages |
 | `examples/duck_typing.py` | Source example for structural typing |
-| `tests/` | Hello-world and round-trip tests |
+| `examples/simd_*.cpp`, `threaded_pipeline.cpp` | SIMD/threading reference corpus (`.expected.txt` outputs, `.gen.cs` snapshots) |
+| `tests/` | Hello-world, round-trip, and SIMD/threading tests |
 
 ## Design rules
 
@@ -95,6 +96,34 @@ python demo_duck.py                 # transpile the example to all five language
 python examples/duck_typing.py      # run the original Python example
 python -m unittest discover -s tests -v
 ```
+
+## SIMD / multithreaded C++ → C# corpus
+
+The C++ frontend normalises x86 intrinsics into `simd_*` builtins, and the C#
+backend emits native .NET equivalents, so performance kernels survive the
+pipeline with real vector and threading APIs.  The reference corpus lives in
+`examples/`: `simd_kernels.cpp` (AVX/AVX2/FMA), `threaded_pipeline.cpp`
+(`std::thread` / `std::mutex` / `std::atomic`), and `simd_threaded_mix.cpp`
+(threads each running an FMA kernel).  Each has a `.expected.txt` reference
+output and a `.gen.cs` snapshot; `tests/test_simd_threading.py` checks the IR
+structure and — when `g++` and `dotnet` are installed — compares the actual
+program output of both sides.
+
+| C++ | VibeIR | C# |
+| --- | --- | --- |
+| `_mm256_add_ps`, `_mm256_fmadd_pd`, ... | `builtin("simd_add"/"simd_fma", ..., data={bits, elem})` | `Vector256.Add`, `Fma.MultiplyAdd` |
+| `_mm256_loadu_ps(a + i)` / `_mm256_storeu_ps` | `builtin("simd_loadu"/"simd_storeu")` | `Vector256.LoadUnsafe(ref a[0], (nuint)i)` / `Vector256.StoreUnsafe` |
+| `__m256` / `__m256d` | `VType("__m256"/"__m256d")` | `Vector256<float>` / `Vector256<double>` |
+| `std::thread t(f, args...)` + `t.join()` | `var(vtype="std::thread")`, call `join` | `new Thread(() => f(args))` + `Start()` / `Join()` |
+| `std::atomic<int>` `.fetch_add(n)` / `.load()` | calls on `VType("std::atomic")` | `Interlocked.Add(ref x, n)` / `Volatile.Read(ref x)` |
+| `std::mutex` `.lock()` / `.unlock()` | calls on `VType("std::mutex")` | `Monitor.Enter(x)` / `Monitor.Exit(x)` |
+| `double a[4] = {0.0, 0.0}` | `var(vtype="fixedarray")` | `double[] a = new double[4] { 0.0, 0.0 }` |
+| `int main()` | `Function(is_entry=True)` | `public static void Main()` |
+
+Notes: `fetch_add` maps to `Interlocked.Add`, which returns the *new* value
+while `fetch_add` returns the old one — faithful when the result is discarded,
+which is how the corpus uses it.  C++ `float` arrays stay `float[]` in C# so
+`__m256` keeps its 8 lanes (a double would halve them).
 
 ## Not supported
 
