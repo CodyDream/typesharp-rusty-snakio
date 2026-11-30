@@ -5,7 +5,7 @@ no aggressive optimization: comments, identifiers and structure survive.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, MISSING
 import json
 from typing import Any, Dict, List, Optional
 
@@ -339,6 +339,47 @@ def parse_type(text: Optional[str]) -> Optional[VType]:
     return VType(name=canonical, original=raw, args=args)
 
 
-def dump(module: Module) -> str:
-    """Human-readable JSON dump of VibeIR (for debugging)."""
-    return json.dumps(asdict(module), indent=2, ensure_ascii=False)
+def _compact(obj: Any) -> Any:
+    """Dataclass -> JSON dict that omits fields still at their declared default.
+
+    Empty lists, ``None`` optionals, ``raw=""``, ``kind="nominal"``, ``mutable=True``
+    ... are simply not mentioned, which shrinks dumps by a large factor while
+    keeping every *value* (identifiers, literals, comments, raw text) intact so
+    dumps stay grep-friendly.  Payload dictionaries (``Expr.data``, ``Stmt.handlers``
+    entries) additionally drop ``None`` / ``False`` / ``""`` / empty list/dict
+    entries: absence means the same thing as the default there.
+    """
+    if is_dataclass(obj) and not isinstance(obj, type):
+        out: Dict[str, Any] = {}
+        for f in fields(obj):
+            value = getattr(obj, f.name)
+            if f.default is not MISSING and value == f.default:
+                continue
+            if f.default_factory is not MISSING and value == f.default_factory():
+                continue
+            out[f.name] = _compact(value)
+        return out
+    if isinstance(obj, list):
+        return [_compact(item) for item in obj]
+    if isinstance(obj, dict):
+        pruned = {}
+        for key, value in obj.items():
+            compact = _compact(value)
+            if compact is None or compact is False or compact == "" \
+                    or compact == [] or compact == {}:
+                continue
+            pruned[key] = compact
+        return pruned
+    return obj
+
+
+def dump(module: Module, compact: bool = True, indent: int = 2) -> str:
+    """JSON dump of VibeIR (for debugging and documentation).
+
+    ``compact=True`` (the default) omits every field that still equals its
+    declared default, so the JSON only mentions what carries information.
+    ``compact=False`` emits the complete ``asdict()`` form — useful when a
+    consumer expects every key to be present.
+    """
+    payload = _compact(module) if compact else asdict(module)
+    return json.dumps(payload, indent=indent, ensure_ascii=False)
