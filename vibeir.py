@@ -11,6 +11,23 @@ from typing import Any, Dict, List, Optional
 
 LANGUAGES = ("python", "rust", "csharp", "cpp", "typescript")
 
+#: Every expression kind the frontends construct (helper constructors plus
+#: direct ``Expr("...")`` spellings).  ``load()`` uses these to rebuild the
+#: right dataclass from a payload, and the IR dictionary documents them.
+EXPR_KINDS = frozenset({
+    "literal", "ident", "binary", "unary", "call", "field", "index", "new",
+    "cast", "raw", "fstring", "conditional", "comprehension", "lambda",
+    "builtin", "typecheck",
+})
+
+#: Every statement kind the frontends construct, including the nested
+#: definition containers some Python-shaped IR uses.
+STMT_KINDS = frozenset({
+    "var", "assign", "expr", "return", "if", "for", "while", "break",
+    "continue", "comment", "block", "raw", "try", "raise", "assert",
+    "function", "funcdef", "def", "method", "class", "classdef",
+})
+
 
 @dataclass
 class VType:
@@ -339,15 +356,15 @@ def parse_type(text: Optional[str]) -> Optional[VType]:
     return VType(name=canonical, original=raw, args=args)
 
 
-def _compact(obj: Any) -> Any:
+def _compact(obj: Any, payload: bool = False) -> Any:
     """Dataclass -> JSON dict that omits fields still at their declared default.
 
     Empty lists, ``None`` optionals, ``raw=""``, ``kind="nominal"``, ``mutable=True``
     ... are simply not mentioned, which shrinks dumps by a large factor while
     keeping every *value* (identifiers, literals, comments, raw text) intact so
-    dumps stay grep-friendly.  Payload dictionaries (``Expr.data``, ``Stmt.handlers``
-    entries) additionally drop ``None`` / ``False`` / ``""`` / empty list/dict
-    entries: absence means the same thing as the default there.
+    dumps stay grep-friendly.  Payload dictionaries (``Expr.data``,
+    ``Stmt.handlers`` entries) keep every key — their schema is exact, not
+    default-filled — so ``load(dump(module)) == module`` stays true.
     """
     if is_dataclass(obj) and not isinstance(obj, type):
         out: Dict[str, Any] = {}
@@ -357,11 +374,22 @@ def _compact(obj: Any) -> Any:
                 continue
             if f.default_factory is not MISSING and value == f.default_factory():
                 continue
-            out[f.name] = _compact(value)
+            if isinstance(obj, Expr) and f.name == "data":
+                out[f.name] = _compact(value, payload=True)
+            elif isinstance(obj, Stmt) and f.name == "handlers":
+                out[f.name] = [_compact(h, payload=True) for h in value]
+            else:
+                out[f.name] = _compact(value)
         return out
     if isinstance(obj, list):
-        return [_compact(item) for item in obj]
+        return [_compact(item, payload) for item in obj]
+    if isinstance(obj, tuple):
+        # e.g. fstring parts: ("text", s) / ("expr", Expr) — keep the tuple
+        # shape; the JSON encoder serialises it as an array.
+        return tuple(_compact(item, payload) for item in obj)
     if isinstance(obj, dict):
+        if payload:
+            return {key: _compact(value, True) for key, value in obj.items()}
         pruned = {}
         for key, value in obj.items():
             compact = _compact(value)
@@ -383,3 +411,95 @@ def dump(module: Module, compact: bool = True, indent: int = 2) -> str:
     """
     payload = _compact(module) if compact else asdict(module)
     return json.dumps(payload, indent=indent, ensure_ascii=False)
+
+
+# Element dataclass for each (owner, field) that holds IR nodes, used by
+# load() to rebuild the right types from a compact payload.
+_ELEMENT_CLS: Dict[Any, Any] = {
+    (Module, "imports"): Import, (Module, "types"): TypeDecl,
+    (Module, "functions"): Function, (Module, "comments"): Comment,
+    (Module, "constants"): Param,
+    (Function, "params"): Param, (Function, "return_type"): VType,
+    (Function, "body"): Stmt, (Function, "comments"): Comment,
+    (TypeDecl, "fields"): Param, (TypeDecl, "methods"): Function,
+    (TypeDecl, "comments"): Comment,
+    (Param, "vtype"): VType, (Param, "default"): Expr, (Param, "expr"): Expr,
+    (VType, "args"): VType, (VType, "members"): Member,
+    (Member, "params"): Param, (Member, "return_type"): VType,
+    (Member, "vtype"): VType,
+    (Expr, "left"): Expr, (Expr, "right"): Expr, (Expr, "args"): Expr,
+    (Expr, "target"): Expr, (Expr, "vtype"): VType, (Expr, "cond"): Expr,
+    (Stmt, "vtype"): VType, (Stmt, "expr"): Expr, (Stmt, "target"): Expr,
+    (Stmt, "cond"): Expr, (Stmt, "body"): Stmt, (Stmt, "orelse"): Stmt,
+    (Stmt, "comments"): Comment, (Stmt, "finalbody"): Stmt,
+}
+
+
+def _rebuild_handler(payload: dict) -> dict:
+    """One ``Stmt.handlers`` entry: plain dict with typed ``body`` items."""
+    type_payload = payload.get("type")
+    return {
+        "type": _rebuild(type_payload, Expr) if type_payload is not None else None,
+        "name": payload.get("name"),
+        "body": [_rebuild(item, Stmt) for item in (payload.get("body") or [])],
+    }
+
+
+def _rebuild(payload: Any, cls: Optional[type] = None) -> Any:
+    """Rebuild IR dataclasses from a dump payload; absent keys take defaults.
+
+    A bare dict carrying a known ``kind`` is rebuilt as the matching Expr/Stmt
+    (payloads inside ``Expr.data`` are typed again this way).
+    """
+    if isinstance(payload, list):
+        return [_rebuild(item, cls) for item in payload]
+    if isinstance(payload, dict):
+        if cls is None:
+            kind = payload.get("kind")
+            if isinstance(kind, str):
+                if kind in EXPR_KINDS:
+                    cls = Expr
+                elif kind in STMT_KINDS:
+                    cls = Stmt
+        if cls is None or not is_dataclass(cls):
+            return {key: _rebuild(value) for key, value in payload.items()}
+        kwargs: Dict[str, Any] = {}
+        for f in fields(cls):
+            if f.name not in payload:
+                continue  # absent -> declared default (compact form)
+            value = payload[f.name]
+            if cls is Stmt and f.name == "handlers":
+                kwargs[f.name] = [_rebuild_handler(item) for item in value]
+                continue
+            kwargs[f.name] = _rebuild(value, _ELEMENT_CLS.get((cls, f.name)))
+        node = cls(**kwargs)
+        if cls is Expr and node.kind == "fstring":
+            # JSON has no tuples: parts arrive as ("text", s) / ("expr", dict)
+            # pairs and the expr side must become an Expr again.
+            data = node.data or {}
+            if isinstance(data.get("parts"), list):
+                parts = []
+                for part in data["parts"]:
+                    if isinstance(part, list) and len(part) == 2 \
+                            and isinstance(part[0], str):
+                        head, value = part
+                        if head == "expr":
+                            parts.append(("expr", _rebuild(value, Expr)))
+                        else:
+                            parts.append((head, value))
+                    else:
+                        parts.append(part)
+                data["parts"] = parts
+                node.data = data
+        return node
+    return payload
+
+
+def load(text: str) -> Module:
+    """Rebuild a Module from a ``dump()`` payload, compact or full.
+
+    Together with ``dump(compact=True)`` this makes the compact form lossless:
+    ``load(dump(module)) == module`` — missing keys simply fall back to the
+    declared dataclass defaults.
+    """
+    return _rebuild(json.loads(text), Module)
