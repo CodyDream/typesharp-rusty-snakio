@@ -46,7 +46,9 @@ rust_code = transpile('print("Hello, World!")', "python", "rust")
 
 | Path | Purpose |
 | --- | --- |
-| `vibeir.py` | IR dataclasses, type model, canonical type mapping, JSON dump |
+| `vibeir.py` | IR dataclasses, type model, canonical type mapping, compact JSON `dump()`/`load()` |
+| `ir_dictionary.py` | Dictionary database of IR↔language mappings, proven against the live pipeline; generates `IR_DICTIONARY.md` |
+| `IR_DICTIONARY.md` | Generated mapping tables: types, kinds + backend coverage, SIMD intrinsics, threading |
 | `frontends/*_frontend.py` | Source language -> VibeIR (`parse`) |
 | `backends/*_backend.py` | VibeIR -> target language (`emit`) |
 | `cli.py` | `transpile()` helper and CLI |
@@ -62,6 +64,11 @@ rust_code = transpile('print("Hello, World!")', "python", "rust")
 - No aggressive optimization — output should be readable.
 - Comments are first-class nodes with style and placement metadata.
 - Types carry both a canonical form and the original source spelling.
+- `vibeir.dump(module)` emits **compact JSON**: fields still at their declared
+  default (empty lists, `None` optionals, `raw=""`, ...) are simply not
+  mentioned, shrinking real dumps to ~33% of the full form while keeping every
+  value. `vibeir.load(text)` rebuilds the Module with defaults, so the form is
+  lossless: `load(dump(module)) == module` (asserted in tests).
 - `print`-style output calls are normalized to a single VibeIR `call(ident("print"), args)`
   and emitted as `println!`, `Console.WriteLine`, `std::cout << ...`, `console.log`, or `print`.
 
