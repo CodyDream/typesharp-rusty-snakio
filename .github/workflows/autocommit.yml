@@ -1,0 +1,43 @@
+name: Auto-commit snapshot
+
+# Commits and pushes any uncommitted changes on GitHub's side every 5 minutes.
+# Note: GitHub may occasionally delay scheduled runs a few minutes under load.
+# GitHub auto-disables schedules after 60 days of no repo activity; this
+# workflow's own commits count as activity.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: autocommit
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "CodyDream"
+          git config user.email "CodyDream@users.noreply.github.com"
+
+      - name: Commit and push changes
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "auto-commit (Actions): snapshot $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
+          git pull --rebase origin main || true
+          git push origin HEAD:main
